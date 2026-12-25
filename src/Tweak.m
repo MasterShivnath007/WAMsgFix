@@ -1,7 +1,14 @@
-// WAMsgFix 1.0.9 - ordinary messages stuck on one tick, WhatsApp Messenger 25.1.80
-// 1.0.9 (local fork): upstream 1.0.8 unchanged (token clamp, ack timeout, 7 bundles)
-// plus a main-app gesture menu (Force Send Messages / Force Receive Messages) and
-// throttled one-shot foreground recovery. No DB edits, no sends, no message content.
+// WAMsgFix 1.0.12 - ordinary messages stuck on one tick, WhatsApp Messenger 25.1.80
+// 1.0.12 (local fork): upstream 1.0.8 unchanged (token clamp, ack timeout, 7 bundles)
+// plus a main-app gesture menu (Force Send Messages / Force Receive Messages /
+// Restart WhatsApp / Cancel), throttled one-shot foreground recovery and an enqueue-
+// triggered one-shot check 4 s after a send is queued.
+// 1.0.9-1.0.11 forced XMPP disconnect/connect chains crashed with SIGSEGV ~25 s
+// after a forced disconnect. 1.0.12 never disconnects or reconnects: forced and
+// automatic recovery only run the safe loaders, bumpAllSendQueues, per-chat
+// bumpSendQueueWithChatJID: and a single dequeueTaskForMessageSend kick with a
+// 1 s rebump. "Restart WhatsApp" is the explicit last-resort menu action.
+// No DB edits, no sends, no message content.
 //
 // WhatsApp attaches a reporting token to texts, photos, videos and voice notes.
 // AB property 8860 (rt_sender_reporting_token_version, default 1) sets its version.
@@ -13,6 +20,7 @@
 #import <objc/message.h>
 #import <float.h>
 #include <string.h>
+#include <stdlib.h>
 
 enum { MinimumVersion=2 };
 static __weak id currentService;
@@ -67,7 +75,7 @@ static void refresh(id service, BOOL wakeQueue) {
     } @catch (NSException *exception) {}
 }
 
-// ---- 1.0.9 additions (main app only) ----
+// ---- 1.0.9+ additions (main app only) ----
 // Force Send / Force Receive and the manual menu. Everything runs on the main
 // queue, is guarded, reads queue counts only (never content or JIDs) and never
 // touches the database, kills anything or enqueues a send.
@@ -83,10 +91,20 @@ static void callZero(id target, const char *name) {
     if (!f) return;
     @try { ((void(*)(id,SEL))f)(target, sel_registerName(name)); } @catch (NSException *e) {}
 }
-// (a) The manual menu runs one forced reconnect chain (main queue only):
-// disconnect -> 1.5 s -> connect -> 6 s -> the existing loaders/bump/per-chat
-// sequence. Never repeated in a loop; concurrent requests join the one chain.
-// Connections without disconnect/connect (v16@0:8) run the sequence directly.
+// Logged only: never gates any action. 1 when canSendMessages returns YES.
+static int gateOf(id service) {
+    IMP f = impFor(service, "canSendMessages", "B16@0:8");
+    if (!f) return 0;
+    BOOL open = NO;
+    @try { open = ((BOOL(*)(id,SEL))f)(service, sel_registerName("canSendMessages")); } @catch (NSException *e) { return 0; }
+    return open ? 1 : 0;
+}
+static BOOL hasStuckQueue(id service);
+// (a) 1.0.12: forced and automatic recovery never disconnect, reconnect or
+// otherwise manipulate the XMPP connection. They run only the safe sequence
+// below (loaders, bumpAllSendQueues, per-chat bump, optional dequeue kick and
+// a single 1 s rebump). This replaced the 1.0.9-1.0.11 disconnect/connect chain
+// (and its bounded retry loop) that crashed with SIGSEGV in beginForced.
 // (d) Every chat queue: bumpSendQueueWithChatJID: for each key (cap 64). When
 // allowKick, a queue with no pending task but sorted sending tasks gets one
 // dequeueTaskForMessageSend (25.1.80 encoding @16@0:8; v16@0:8 also allowed).
@@ -174,8 +192,8 @@ static void bumpChatQueuesLater(id service) {
     });
 }
 static int forcing; // main queue only: we are inside our own loader calls
-static BOOL reconnectInFlight, reconnectPendingSend, reconnectPendingReceive;
-// Existing loaders + bump + per-chat sequence, run 6 s after the reconnect.
+// Existing loaders + bump + per-chat (+ optional dequeue kick), main queue only.
+// This is the ONLY recovery action in 1.0.12; it touches no connection.
 static void forceFinish(id service, BOOL send) {
     if (!service) { NSLog(@"[WAMsgFixMenu] force-%@ noservice", send ? @"send" : @"receive"); return; }
     forcing++;
@@ -187,48 +205,51 @@ static void forceFinish(id service, BOOL send) {
     NSUInteger bumped = 0, kicked = 0, queues = 0;
     @try { processChatQueues(service, send, &bumped, &kicked, &queues); } @catch (NSException *e) {}
     if (send) {
-        NSLog(@"[WAMsgFixMenu] force-send q=%lu bumped=%lu kicked=%lu",
-              (unsigned long)queues, (unsigned long)bumped, (unsigned long)kicked);
+        NSLog(@"[WAMsgFixMenu] force-send q=%lu bumped=%lu kicked=%lu gate=%d",
+              (unsigned long)queues, (unsigned long)bumped, (unsigned long)kicked, gateOf(service));
         if (kicked > 0) { @try { bumpChatQueuesLater(service); } @catch (NSException *e) {} }
     } else {
-        NSLog(@"[WAMsgFixMenu] force-receive q=%lu", (unsigned long)queues);
+        NSLog(@"[WAMsgFixMenu] force-receive q=%lu gate=%d", (unsigned long)queues, gateOf(service));
     }
 }
-// One-shot chain: disconnect, connect 1.5 s later, loaders/bump/per-chat 6 s after.
-static void beginForced(id service, BOOL send) {
-    if (!service) { NSLog(@"[WAMsgFixMenu] force-%@ noservice", send ? @"send" : @"receive"); return; }
-    @try {
-        id conn = connectionOf(service);
-        if (!conn || !impFor(conn, "disconnect", "v16@0:8") || !impFor(conn, "connect", "v16@0:8")) {
-            forceFinish(service, send);
-            return;
-        }
-        if (reconnectInFlight) {
-            if (send) reconnectPendingSend = YES; else reconnectPendingReceive = YES;
-            return;
-        }
-        reconnectInFlight = YES;
-        callZero(conn, "disconnect");
-        NSLog(@"[WAMsgFixMenu] force-%@ reconnect", send ? @"send" : @"receive");
-        __weak id weakService = service;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            id owner = weakService;
-            if (owner) { @try { callZero(connectionOf(owner), "connect"); } @catch (NSException *e) {} }
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                id done = weakService;
-                reconnectInFlight = NO;
-                BOOL pendingSend = reconnectPendingSend, pendingReceive = reconnectPendingReceive;
-                reconnectPendingSend = reconnectPendingReceive = NO;
-                if (!done) return;
-                @try { forceFinish(done, send); } @catch (NSException *e) {}
-                @try { if (pendingSend) forceFinish(done, YES); } @catch (NSException *e) {}
-                @try { if (pendingReceive) forceFinish(done, NO); } @catch (NSException *e) {}
-            });
-        });
-    } @catch (NSException *e) {
-        reconnectInFlight = NO;
-        @try { forceFinish(service, send); } @catch (NSException *e2) {}
+// Enqueue-triggered recovery: one pending check at a time, >= 10 s between
+// checks, 4 s after an ordinary send is queued. If the check finds a stuck
+// queue while WhatsApp is foreground it runs the safe send + receive actions
+// once (no disconnect, no reconnect, no retry chain). One-shot timers only.
+static void forceSendCore(id service);
+static void forceReceiveCore(id service);
+static BOOL enqueueCheckPending;
+static CFAbsoluteTime lastEnqueueCheck;
+static void enqueueCheck(id service) {
+    enqueueCheckPending = NO;
+    if (!service) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (lastEnqueueCheck > 0 && now - lastEnqueueCheck < 10.0) return;
+    lastEnqueueCheck = now;
+    if (!active()) return;
+    BOOL stuck = NO;
+    @try { stuck = hasStuckQueue(service); } @catch (NSException *e) {}
+    int gate = gateOf(service);
+    if (!stuck) {
+        NSLog(@"[WAMsgFixMenu] enqueue-check stuck=0 gate=%d", gate);
+        return;
     }
+    NSLog(@"[WAMsgFixMenu] enqueue-check stuck=1 safe-recover gate=%d", gate);
+    @try { forceSendCore(service); } @catch (NSException *e) {}
+    @try { forceReceiveCore(service); } @catch (NSException *e) {}
+    BOOL still = NO;
+    @try { still = hasStuckQueue(service); } @catch (NSException *e) {}
+    if (still) NSLog(@"[WAMsgFixMenu] enqueue-check still-stuck gate=%d", gateOf(service));
+}
+static void scheduleEnqueueCheck(id service) {
+    if (!service || enqueueCheckPending) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (lastEnqueueCheck > 0 && now - lastEnqueueCheck < 10.0) return;
+    enqueueCheckPending = YES;
+    __weak id weakService = service;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        enqueueCheck(weakService);
+    });
 }
 static void forceSendCore(id service) {
     if (!NSThread.isMainThread) {
@@ -236,7 +257,7 @@ static void forceSendCore(id service) {
         dispatch_async(dispatch_get_main_queue(), ^{ forceSendCore(weakService); });
         return;
     }
-    beginForced(service, YES);
+    @try { forceFinish(service, YES); } @catch (NSException *e) {}
 }
 static void forceReceiveCore(id service) {
     if (!NSThread.isMainThread) {
@@ -244,14 +265,14 @@ static void forceReceiveCore(id service) {
         dispatch_async(dispatch_get_main_queue(), ^{ forceReceiveCore(weakService); });
         return;
     }
-    beginForced(service, NO);
+    @try { forceFinish(service, NO); } @catch (NSException *e) {}
 }
 
 // Automatic recovery: one-shot on foreground return and once 3 s after install.
 // Foreground only, >= 60 s throttle, no polling, no repeating timers.
 // Detection first (queues only, capped): a queue with no pending task but
-// sorted sending tasks is stuck. Only then the full disconnect/connect cycle;
-// otherwise a light load+bump without disconnect.
+// sorted sending tasks is stuck. If stuck, run the safe send + receive actions
+// once and log still-stuck if it remains; no disconnect/connect, no retries.
 static BOOL hasStuckQueue(id service) {
     if (!service) return NO;
     @try {
@@ -282,19 +303,6 @@ static BOOL hasStuckQueue(id service) {
     } @catch (NSException *e) {}
     return NO;
 }
-static void lightRecover(id service) {
-    @try {
-        id conn = connectionOf(service);
-        if (conn) callZero(conn, "connect");
-        else callZero(service, "checkConnection");
-    } @catch (NSException *e) {}
-    forcing++;
-    @try {
-        callZero(service, "asyncLoadPendingMessagesWhenConnected");
-        callZero(service, "loadPendingMessages");
-    } @catch (NSException *e) {} @finally { forcing--; }
-    @try { callZero(service, "bumpAllSendQueues"); } @catch (NSException *e) {}
-}
 static CFAbsoluteTime lastAutoRecover;
 static void autoRecover(NSString *why) {
     if (!NSThread.isMainThread) {
@@ -308,15 +316,19 @@ static void autoRecover(NSString *why) {
     id service = currentService;
     if (!service) return;
     lastAutoRecover = now;
-    BOOL stuck = hasStuckQueue(service);
+    BOOL stuck = NO;
+    @try { stuck = hasStuckQueue(service); } @catch (NSException *e) {}
+    int gate = gateOf(service);
     if (stuck) {
-        NSLog(@"[WAMsgFixMenu] auto %@ stuck=1 reconnect", why);
+        NSLog(@"[WAMsgFixMenu] auto %@ stuck=1 safe-recover gate=%d", why, gate);
         @try { forceSendCore(service); } @catch (NSException *e) {}
         @try { forceReceiveCore(service); } @catch (NSException *e) {}
+        BOOL still = NO;
+        @try { still = hasStuckQueue(service); } @catch (NSException *e) {}
+        if (still) NSLog(@"[WAMsgFixMenu] auto %@ still-stuck gate=%d", why, gateOf(service));
         return;
     }
-    NSLog(@"[WAMsgFixMenu] auto %@ stuck=0 light", why);
-    @try { lightRecover(service); } @catch (NSException *e) {}
+    NSLog(@"[WAMsgFixMenu] auto %@ stuck=0 gate=%d", why, gate);
 }
 static void installAutoRecover(void) {
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
@@ -334,6 +346,7 @@ static void installAutoRecover(void) {
 - (void)handleGesture:(id)gesture;
 - (void)forceSendMessages;
 - (void)forceReceiveMessages;
+- (void)restartWhatsApp;
 - (BOOL)gestureRecognizer:(id)gesture shouldRecognizeSimultaneouslyWithGestureRecognizer:(id)other;
 @end
 @implementation WAMenuTarget
@@ -368,6 +381,13 @@ static void installAutoRecover(void) {
     if (!service) { NSLog(@"[WAMsgFixMenu] force-receive noservice"); return; }
     @try { forceReceiveCore(service); } @catch (NSException *e) {}
 }
+// Explicit last-resort tap only (never automatic): exit after 0.5 s so the next
+// launch starts WhatsApp clean. Does not touch the database or the queue.
+- (void)restartWhatsApp {
+    NSLog(@"[WAMsgFixMenu] menu-restart");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ exit(0); });
+}
 - (void)presentMenu {
     @try {
         UIApplication *app = [UIApplication sharedApplication];
@@ -386,6 +406,8 @@ static void installAutoRecover(void) {
             handler:^(UIAlertAction *action) { [weakSelf forceSendMessages]; }]];
         [alert addAction:[UIAlertAction actionWithTitle:@"Force Receive Messages" style:UIAlertActionStyleDefault
             handler:^(UIAlertAction *action) { [weakSelf forceReceiveMessages]; }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Restart WhatsApp" style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *action) { [weakSelf restartWhatsApp]; }]];
         [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
         [controller presentViewController:alert animated:YES completion:nil];
     } @catch (NSException *e) {}
@@ -609,6 +631,10 @@ static void onEnqueue(id obj, SEL cmd, id task) {
     currentService = obj;
     record(obj, task, YES);
     enqueue(obj, cmd, task);
+    // Upstream record() unchanged; our one-shot check runs 4 s later (main queue).
+    __weak id weakOwner = obj;
+    if (NSThread.isMainThread) scheduleEnqueueCheck(weakOwner);
+    else dispatch_async(dispatch_get_main_queue(), ^{ scheduleEnqueueCheck(weakOwner); });
 }
 static void onComplete(id obj, SEL cmd, id task, BOOL ok) {
     currentService = obj;

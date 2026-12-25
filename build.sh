@@ -16,7 +16,7 @@ for v in rootful rootless; do
   cat > "$d/DEBIAN/control" <<END
 Package: uk.551.wamsgfix
 Name: WAMsgFix
-Version: 1.0.9
+Version: 1.0.12
 Architecture: $a
 Maintainer: 551.UK
 Section: Tweaks
@@ -24,6 +24,6 @@ Depends: mobilesubstrate, $fw
 Conflicts: uk.551.watextcompat, uk.551.wareporttoken, uk.551.watokenfix
 Description: Fixes ordinary messages stuck on one tick in WhatsApp Messenger 25.1.80 by sending a current reporting token version.
 END
-  dpkg-deb -Zxz --root-owner-group --build "$d" "WAMsgFix_1.0.9_$v.deb" >/dev/null
+  dpkg-deb -Zxz --root-owner-group --build "$d" "WAMsgFix_1.0.12_$v.deb" >/dev/null
   rm -rf "$d"
 done
