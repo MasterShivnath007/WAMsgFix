@@ -16,52 +16,60 @@ I went with version 2 because it was the lowest version that worked without remo
 
 ---
 
-## Fork changes (MasterShivnath007 1.0.3)
+## Fork changes (MasterShivnath007 1.0.9)
 
-Fork of [551UK/WAMsgFix](https://github.com/551UK/WAMsgFix) (upstream 1.0.1). The
-8860 (`rt_sender_reporting_token_version`) clamp to `>= 2` is unchanged. Fork
-release: https://github.com/MasterShivnath007/WAMsgFix/releases/tag/v1.0.3
+Fork of [551UK/WAMsgFix](https://github.com/551UK/WAMsgFix) (upstream 1.0.8,
+MIT). The 8860 (`rt_sender_reporting_token_version`) clamp to `>= 2` is
+unchanged. `LICENSE` keeps the upstream MIT notice. Fork release:
+https://github.com/MasterShivnath007/WAMsgFix/releases/tag/v1.0.9
 
-- **Bundle coverage:** the filter and constructor check now cover the main app
-  plus the app extensions — `net.whatsapp.WhatsApp.ServiceExtension`,
-  `NotificationExtension`, `Intents`, `ShareExtension`, `WidgetExtension`,
-  `BroadcastUploadExtension`. This is what lets files, images and videos send
-  in 25.1.80.
-- **Install retries:** retry every 500 ms for up to 15 s (30 attempts) instead
-  of the upstream four attempts.
-- **1.0.3 watchdog:** main app only. Tracks `WAMessagingService`
-  `enqueueSendTask:`, `completeSendTask:sendSuccess:` and
-  `failSendTask:reason:e2eFailureReason:` (counts and timestamps only, no
-  message content). After 180 s with a pending send in the foreground it calls
-  the app's own `bumpAllSendQueues` and `XMPPConnection checkConnection` once per
-  stall episode (30 s tick). Logs `[WAMsgFix] watchdog: stuck send detected ...`
-  and `send queue clear`; no kill/DB/C hooks.
-- **Version:** 1.0.3.
+- **Two-finger double-tap menu** (three-finger single-tap fallback) on the
+  WhatsApp key window: **Force Send Messages** / **Force Receive Messages** /
+  **Cancel**. Each action runs on the main queue, is guarded, and runs a full
+  XMPP cycle once: `disconnect` → wait 1.5 s → `connect` → wait 6 s →
+  `asyncLoadPendingMessagesWhenConnected` / `loadPendingMessages` →
+  `bumpAllSendQueues` → per-chat `bumpSendQueueWithChatJID:` (+ dequeue kick,
+  then one 1 s rebump). Connections lacking those selectors run the existing
+  load/bump sequence directly. Concurrent requests join the in-flight chain.
+- **Automatic foreground recovery:** runs on foreground return and once 3 s
+  after launch (foreground only, ≥ 60 s throttle, no polling, no repeating
+  timers). It inspects `_chatJIDToSendQueue` counts only (capped at 64). If any
+  queue has `_pendingSendTask == nil` with `_sortedSendingTasks.count > 0`, it
+  runs the full disconnect/connect cycle; otherwise it does a light
+  connect/load/bump with no disconnect. Logs
+  `[WAMsgFixMenu] auto <active|launch> stuck=1 reconnect` or `stuck=0 light`.
+- **Safety:** no database edits, no message content or JIDs are read, and no
+  sends are enqueued. Logs contain counts and timestamps only.
+- **Playbook:** see [WA_STUCK_FIX_PLAYBOOK.md](WA_STUCK_FIX_PLAYBOOK.md) for the
+  proven stuck-queue recovery sequence and log markers.
+
+### Install (1.0.9)
+
+Download `WAMsgFix_1.0.9_rootful.deb` (rootful) or `WAMsgFix_1.0.9_rootless.deb`
+(rootless) from the
+[releases page](https://github.com/MasterShivnath007/WAMsgFix/releases/tag/v1.0.9),
+install with Sileo, Zebra or Filza, then fully close and reopen WhatsApp.
+
+### Use
+
+- Two-finger double-tap anywhere in WhatsApp (or three-finger single-tap) to
+  open the WAMsgFix menu.
+- **Force Send Messages:** reconnects XMPP and bumps all send queues.
+- **Force Receive Messages:** reconnects XMPP and reloads pending messages.
+- Automatic recovery runs on foreground return; there is nothing to configure.
+- Messages already stuck before install still need a resend, or use Force Send.
 
 ### Tested config
 
 WhatsApp 25.1.80 (686433971) on Taurine, iOS 14.3 (rootful, arm64), 8860 = 2
-live. Tested text, links, screenshots, small files and videos; watchdog armed
-and recovery logged. Rootless deb is built but was not tested on device.
+live. Rootless deb is built but was not tested on device.
 
 ### Limits (honest)
 
 - WhatsApp Web companion login stays ~1/10 intermittent. It is NOT fixed in this
-  tweak (the companion-hello cache is Swift-only). After any failed scan,
-  force-quit and relaunch WhatsApp before rescanning; scan once, keep the app in
-  the foreground and unlocked.
-- The 1.0.3 watchdog tracks only live enqueues seen while the hook is armed.
-  Messages already sitting in a persisted queue from before launch are not
-  counted, so a stall caused by persisted queue state is not covered by the
-  watchdog's pending count.
-- Recovery only fires while the app is in the foreground; absence of the
-  `stuck send detected` log line means no auto-recovery occurred.
-- Messages already stuck on one tick before install are not auto-retried —
-  resend them.
-
-### Install
-
-Add the Sileo source or download `WAMsgFix_1.0.3_rootful.deb` (rootful) or
-`WAMsgFix_1.0.3_rootless.deb` (rootless) from the
-[releases page](https://github.com/MasterShivnath007/WAMsgFix/releases/tag/v1.0.3),
-install, then respring or fully close and reopen WhatsApp.
+  tweak. After any failed scan, force-quit and relaunch WhatsApp before
+  rescanning; scan once, keep the app foregrounded and unlocked.
+- Recovery only fires in the foreground. No `[WAMsgFixMenu] auto` log line
+  means no auto-recovery ran.
+- Messages already stuck on one tick before install are not auto-retried; use
+  Force Send or resend them.

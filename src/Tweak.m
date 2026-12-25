@@ -1,202 +1,809 @@
-// WAMsgFix 1.0.3 - ordinary messages stuck on one tick, WhatsApp Messenger 25.1.80
+// WAMsgFix 1.0.9 - ordinary messages stuck on one tick, WhatsApp Messenger 25.1.80
+// 1.0.9 (local fork): upstream 1.0.8 unchanged (token clamp, ack timeout, 7 bundles)
+// plus a main-app gesture menu (Force Send Messages / Force Receive Messages) and
+// throttled one-shot foreground recovery. No DB edits, no sends, no message content.
 //
-// Base (1.0.2): WhatsApp attaches a reporting token to texts, photos, videos and
-// voice notes. AB property 8860 (rt_sender_reporting_token_version, default 1)
-// sets its version. On-device test, 22 Dec 2026: version 1 stays on one tick;
-// 0 (no token), 2 and 3 are delivered. This raises the version to at least 2.
-//
-// 1.0.3 adds a main-app watchdog for the grey-clock stall seen after a failed
-// WhatsApp Web login: messages enqueue but do not complete while the XMPP socket
-// is wedged. It only records send counts/timestamps (no message content), and
-// after 180 s with a pending send in the foreground it calls the app's own
-// send-queue bump (WAMessagingService bumpAllSendQueues) and XMPP health check
-// (XMPPConnection checkConnection) once per stall episode. Log-only otherwise.
+// WhatsApp attaches a reporting token to texts, photos, videos and voice notes.
+// AB property 8860 (rt_sender_reporting_token_version, default 1) sets its version.
+// On-device test, 22 Dec 2026: version 1 stays on one tick; 0 (no token), 2 and 3
+// are delivered. This raises the version to at least 2.
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
-#import <dispatch/dispatch.h>
-#import <os/lock.h>
+#import <float.h>
+#include <string.h>
 
 enum { MinimumVersion=2 };
+static __weak id currentService;
 static long (*original)(id,SEL,id,long);
 static long integerForKey(id self,SEL _cmd,id key,long fallback) {
     long value=original(self,_cmd,key,fallback);
     if (value<MinimumVersion && [key isKindOfClass:NSString.class] && [key isEqualToString:@"8860"]) return MinimumVersion;
     return value;
 }
-static BOOL supportedBundle(NSString *bundle) {
-    if (![bundle isKindOfClass:NSString.class]) return NO;
-    static NSArray<NSString *> *bundles;
+
+// The optional send monitor runs only in Messenger. Never retain a task,
+// read a message body or enqueue another send. All state lives on the main queue.
+@protocol WMFService
+- (void)connect;
+- (void)bumpAllSendQueues;
+- (BOOL)isConnected;
+- (BOOL)hasPendingSendTask;
+- (int)connectionId;
+- (void)disconnect;
++ (id)sharedApplication;
+- (NSInteger)applicationState;
+@end
+
+static BOOL matches(Method method, const char *types) {
+    const char *actual = method ? method_getTypeEncoding(method) : NULL;
+    return actual && !strcmp(actual, types);
+}
+// The service keeps its connection in an ivar and has no getter for it.
+static id connectionOf(id service) {
+    Ivar ivar = class_getInstanceVariable(object_getClass(service), "_xmppConnection");
+    const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+    return type && type[0] == '@' ? object_getIvar(service, ivar) : nil;
+}
+static BOOL active(void) {
+    Class appClass = objc_getClass("UIApplication");
+    if (![appClass respondsToSelector:@selector(sharedApplication)]) return NO;
+    id app = [(Class<WMFService>)appClass sharedApplication];
+    return [app respondsToSelector:@selector(applicationState)] &&
+           [(id<WMFService>)app applicationState] == 0;
+}
+static void refresh(id service, BOOL wakeQueue) {
+    @try {
+        // As WhatsApp does on foregrounding: checks a live connection, reopens a closed one.
+        id conn = connectionOf(service);
+        if (conn && matches(class_getInstanceMethod(object_getClass(conn), @selector(connect)), "v16@0:8"))
+            [(id<WMFService>)conn connect];
+    } @catch (NSException *exception) {}
+    if (!wakeQueue) return;
+    @try {
+        if (matches(class_getInstanceMethod(object_getClass(service), @selector(bumpAllSendQueues)), "v16@0:8"))
+            [(id<WMFService>)service bumpAllSendQueues];
+    } @catch (NSException *exception) {}
+}
+
+// ---- 1.0.9 additions (main app only) ----
+// Force Send / Force Receive and the manual menu. Everything runs on the main
+// queue, is guarded, reads queue counts only (never content or JIDs) and never
+// touches the database, kills anything or enqueues a send.
+
+static IMP impFor(id target, const char *name, const char *types) {
+    if (!target) return NULL;
+    Method m = class_getInstanceMethod(object_getClass(target), sel_registerName(name));
+    if (!m || (types && !matches(m, types))) return NULL;
+    return method_getImplementation(m);
+}
+static void callZero(id target, const char *name) {
+    IMP f = impFor(target, name, "v16@0:8");
+    if (!f) return;
+    @try { ((void(*)(id,SEL))f)(target, sel_registerName(name)); } @catch (NSException *e) {}
+}
+// (a) The manual menu runs one forced reconnect chain (main queue only):
+// disconnect -> 1.5 s -> connect -> 6 s -> the existing loaders/bump/per-chat
+// sequence. Never repeated in a loop; concurrent requests join the one chain.
+// Connections without disconnect/connect (v16@0:8) run the sequence directly.
+// (d) Every chat queue: bumpSendQueueWithChatJID: for each key (cap 64). When
+// allowKick, a queue with no pending task but sorted sending tasks gets one
+// dequeueTaskForMessageSend (25.1.80 encoding @16@0:8; v16@0:8 also allowed).
+static void processChatQueues(id service, BOOL allowKick,
+                              NSUInteger *bumpedOut, NSUInteger *kickedOut, NSUInteger *queuesOut) {
+    NSUInteger bumped = 0, kicked = 0, queues = 0;
+    @try {
+        Class cls = object_getClass(service);
+        Ivar chosen = class_getInstanceVariable(cls, "_chatJIDToSendQueue");
+        if (chosen && ivar_getTypeEncoding(chosen)[0] != '@') chosen = NULL;
+        if (!chosen) {
+            // Bounded fallback: find the queue dictionary ivar by name.
+            unsigned count = 0, limit = 128;
+            Ivar *ivars = class_copyIvarList(cls, &count);
+            if (ivars) {
+                for (unsigned i = 0; i < count && i < limit && !chosen; i++) {
+                    const char *name = ivar_getName(ivars[i]);
+                    const char *type = ivar_getTypeEncoding(ivars[i]);
+                    if (name && type && type[0] == '@' &&
+                        (strcasestr(name, "ChatJIDToSendQueue") || strstr(name, "sendQueue")))
+                        chosen = ivars[i];
+                }
+                free(ivars);
+            }
+        }
+        if (!chosen) return;
+        SEL bumpSel = sel_registerName("bumpSendQueueWithChatJID:");
+        Method bumpMethod = class_getInstanceMethod(cls, bumpSel);
+        if (!bumpMethod || !matches(bumpMethod, "v24@0:8@16")) return;
+        IMP bump = method_getImplementation(bumpMethod);
+        if (!bump) return;
+        id dict = object_getIvar(service, chosen);
+        if (!dict || ![dict respondsToSelector:@selector(allKeys)]) return;
+        NSArray *keys = [(NSDictionary *)dict allKeys];
+        if (!keys || ![keys respondsToSelector:@selector(count)]) return;
+        NSUInteger keyCount = keys.count;
+        if (keyCount > 64) keyCount = 64;
+        queues = keyCount;
+        for (NSUInteger i = 0; i < keyCount; i++) {
+            id key = [keys objectAtIndex:i];
+            if (!key) continue;
+            @try { ((void(*)(id,SEL,id))bump)(service, bumpSel, key); bumped++; }
+            @catch (NSException *e) {}
+            if (!allowKick) continue;
+            @try {
+                id queue = [(NSDictionary *)dict objectForKey:key];
+                if (!queue) continue;
+                Class qcls = object_getClass(queue);
+                Ivar pendingIvar = class_getInstanceVariable(qcls, "_pendingSendTask");
+                Ivar sortedIvar = class_getInstanceVariable(qcls, "_sortedSendingTasks");
+                if (!pendingIvar || !sortedIvar) continue;
+                const char *pt = ivar_getTypeEncoding(pendingIvar), *st = ivar_getTypeEncoding(sortedIvar);
+                if (!pt || pt[0] != '@' || !st || st[0] != '@') continue;
+                if (object_getIvar(queue, pendingIvar) != nil) continue;
+                id sorted = object_getIvar(queue, sortedIvar);
+                if (!sorted || ![sorted respondsToSelector:@selector(count)]) continue;
+                if ([(NSArray *)sorted count] == 0) continue;
+                SEL deqSel = sel_registerName("dequeueTaskForMessageSend");
+                Method deq = class_getInstanceMethod(qcls, deqSel);
+                if (!deq) continue;
+                const char *de = method_getTypeEncoding(deq);
+                if (!de || (strcmp(de, "@16@0:8") && strcmp(de, "v16@0:8"))) continue;
+                IMP deqImp = method_getImplementation(deq);
+                if (!deqImp) continue;
+                // The returned task is intentionally ignored (void ABI cast).
+                ((void(*)(id,SEL))deqImp)(queue, deqSel);
+                kicked++;
+            } @catch (NSException *e) {}
+        }
+    } @catch (NSException *e) {}
+    if (bumpedOut) *bumpedOut = bumped;
+    if (kickedOut) *kickedOut = kicked;
+    if (queuesOut) *queuesOut = queues;
+}
+// One second after a kick, bump every chat queue once more (single shot).
+static void bumpChatQueuesLater(id service) {
+    __weak id weakService = service;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        id owner = weakService;
+        if (!owner) return;
+        NSUInteger bumped = 0, queues = 0;
+        @try { processChatQueues(owner, NO, &bumped, NULL, &queues); } @catch (NSException *e) {}
+        NSLog(@"[WAMsgFixMenu] force-send-rebump q=%lu bumped=%lu",
+              (unsigned long)queues, (unsigned long)bumped);
+    });
+}
+static int forcing; // main queue only: we are inside our own loader calls
+static BOOL reconnectInFlight, reconnectPendingSend, reconnectPendingReceive;
+// Existing loaders + bump + per-chat sequence, run 6 s after the reconnect.
+static void forceFinish(id service, BOOL send) {
+    if (!service) { NSLog(@"[WAMsgFixMenu] force-%@ noservice", send ? @"send" : @"receive"); return; }
+    forcing++;
+    @try {
+        callZero(service, "asyncLoadPendingMessagesWhenConnected");
+        callZero(service, "loadPendingMessages");
+    } @catch (NSException *e) {} @finally { forcing--; }
+    @try { callZero(service, "bumpAllSendQueues"); } @catch (NSException *e) {}
+    NSUInteger bumped = 0, kicked = 0, queues = 0;
+    @try { processChatQueues(service, send, &bumped, &kicked, &queues); } @catch (NSException *e) {}
+    if (send) {
+        NSLog(@"[WAMsgFixMenu] force-send q=%lu bumped=%lu kicked=%lu",
+              (unsigned long)queues, (unsigned long)bumped, (unsigned long)kicked);
+        if (kicked > 0) { @try { bumpChatQueuesLater(service); } @catch (NSException *e) {} }
+    } else {
+        NSLog(@"[WAMsgFixMenu] force-receive q=%lu", (unsigned long)queues);
+    }
+}
+// One-shot chain: disconnect, connect 1.5 s later, loaders/bump/per-chat 6 s after.
+static void beginForced(id service, BOOL send) {
+    if (!service) { NSLog(@"[WAMsgFixMenu] force-%@ noservice", send ? @"send" : @"receive"); return; }
+    @try {
+        id conn = connectionOf(service);
+        if (!conn || !impFor(conn, "disconnect", "v16@0:8") || !impFor(conn, "connect", "v16@0:8")) {
+            forceFinish(service, send);
+            return;
+        }
+        if (reconnectInFlight) {
+            if (send) reconnectPendingSend = YES; else reconnectPendingReceive = YES;
+            return;
+        }
+        reconnectInFlight = YES;
+        callZero(conn, "disconnect");
+        NSLog(@"[WAMsgFixMenu] force-%@ reconnect", send ? @"send" : @"receive");
+        __weak id weakService = service;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            id owner = weakService;
+            if (owner) { @try { callZero(connectionOf(owner), "connect"); } @catch (NSException *e) {} }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                id done = weakService;
+                reconnectInFlight = NO;
+                BOOL pendingSend = reconnectPendingSend, pendingReceive = reconnectPendingReceive;
+                reconnectPendingSend = reconnectPendingReceive = NO;
+                if (!done) return;
+                @try { forceFinish(done, send); } @catch (NSException *e) {}
+                @try { if (pendingSend) forceFinish(done, YES); } @catch (NSException *e) {}
+                @try { if (pendingReceive) forceFinish(done, NO); } @catch (NSException *e) {}
+            });
+        });
+    } @catch (NSException *e) {
+        reconnectInFlight = NO;
+        @try { forceFinish(service, send); } @catch (NSException *e2) {}
+    }
+}
+static void forceSendCore(id service) {
+    if (!NSThread.isMainThread) {
+        __weak id weakService = service;
+        dispatch_async(dispatch_get_main_queue(), ^{ forceSendCore(weakService); });
+        return;
+    }
+    beginForced(service, YES);
+}
+static void forceReceiveCore(id service) {
+    if (!NSThread.isMainThread) {
+        __weak id weakService = service;
+        dispatch_async(dispatch_get_main_queue(), ^{ forceReceiveCore(weakService); });
+        return;
+    }
+    beginForced(service, NO);
+}
+
+// Automatic recovery: one-shot on foreground return and once 3 s after install.
+// Foreground only, >= 60 s throttle, no polling, no repeating timers.
+// Detection first (queues only, capped): a queue with no pending task but
+// sorted sending tasks is stuck. Only then the full disconnect/connect cycle;
+// otherwise a light load+bump without disconnect.
+static BOOL hasStuckQueue(id service) {
+    if (!service) return NO;
+    @try {
+        Class cls = object_getClass(service);
+        Ivar chosen = class_getInstanceVariable(cls, "_chatJIDToSendQueue");
+        if (!chosen || ivar_getTypeEncoding(chosen)[0] != '@') return NO;
+        id dict = object_getIvar(service, chosen);
+        if (!dict || ![dict respondsToSelector:@selector(allKeys)]) return NO;
+        NSArray *keys = [(NSDictionary *)dict allKeys];
+        NSUInteger n = keys ? keys.count : 0;
+        if (n > 64) n = 64;
+        for (NSUInteger i = 0; i < n; i++) {
+            @try {
+                id queue = [(NSDictionary *)dict objectForKey:[keys objectAtIndex:i]];
+                if (!queue) continue;
+                Class qcls = object_getClass(queue);
+                Ivar pendingIvar = class_getInstanceVariable(qcls, "_pendingSendTask");
+                Ivar sortedIvar = class_getInstanceVariable(qcls, "_sortedSendingTasks");
+                if (!pendingIvar || !sortedIvar) continue;
+                const char *pt = ivar_getTypeEncoding(pendingIvar), *st = ivar_getTypeEncoding(sortedIvar);
+                if (!pt || pt[0] != '@' || !st || st[0] != '@') continue;
+                if (object_getIvar(queue, pendingIvar) != nil) continue;
+                id sorted = object_getIvar(queue, sortedIvar);
+                if (!sorted || ![sorted respondsToSelector:@selector(count)]) continue;
+                if ([(NSArray *)sorted count] > 0) return YES;
+            } @catch (NSException *e) {}
+        }
+    } @catch (NSException *e) {}
+    return NO;
+}
+static void lightRecover(id service) {
+    @try {
+        id conn = connectionOf(service);
+        if (conn) callZero(conn, "connect");
+        else callZero(service, "checkConnection");
+    } @catch (NSException *e) {}
+    forcing++;
+    @try {
+        callZero(service, "asyncLoadPendingMessagesWhenConnected");
+        callZero(service, "loadPendingMessages");
+    } @catch (NSException *e) {} @finally { forcing--; }
+    @try { callZero(service, "bumpAllSendQueues"); } @catch (NSException *e) {}
+}
+static CFAbsoluteTime lastAutoRecover;
+static void autoRecover(NSString *why) {
+    if (!NSThread.isMainThread) {
+        NSString *copy = [why copy];
+        dispatch_async(dispatch_get_main_queue(), ^{ autoRecover(copy); });
+        return;
+    }
+    if (!active()) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (lastAutoRecover > 0 && now - lastAutoRecover < 60.0) return;
+    id service = currentService;
+    if (!service) return;
+    lastAutoRecover = now;
+    BOOL stuck = hasStuckQueue(service);
+    if (stuck) {
+        NSLog(@"[WAMsgFixMenu] auto %@ stuck=1 reconnect", why);
+        @try { forceSendCore(service); } @catch (NSException *e) {}
+        @try { forceReceiveCore(service); } @catch (NSException *e) {}
+        return;
+    }
+    NSLog(@"[WAMsgFixMenu] auto %@ stuck=0 light", why);
+    @try { lightRecover(service); } @catch (NSException *e) {}
+}
+static void installAutoRecover(void) {
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            autoRecover(@"active");
+        }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ autoRecover(@"launch"); });
+}
+
+// Two-finger double-tap (three-finger single-tap fallback) on the key window.
+// No shake, no sendEvent swizzle, cancelsTouchesInView = NO.
+@interface WAMenuTarget : NSObject
++ (instancetype)shared;
+- (void)handleGesture:(id)gesture;
+- (void)forceSendMessages;
+- (void)forceReceiveMessages;
+- (BOOL)gestureRecognizer:(id)gesture shouldRecognizeSimultaneouslyWithGestureRecognizer:(id)other;
+@end
+@implementation WAMenuTarget
++ (instancetype)shared {
+    static WAMenuTarget *target;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ target = [WAMenuTarget new]; });
+    return target;
+}
+- (BOOL)gestureRecognizer:(id)gesture shouldRecognizeSimultaneouslyWithGestureRecognizer:(id)other {
+    return YES;
+}
+- (void)handleGesture:(id)gesture {
+    if (NSThread.isMainThread) [self presentMenu];
+    else dispatch_async(dispatch_get_main_queue(), ^{ [self presentMenu]; });
+}
+- (void)forceSendMessages {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self forceSendMessages]; });
+        return;
+    }
+    id service = currentService;
+    if (!service) { NSLog(@"[WAMsgFixMenu] force-send noservice"); return; }
+    @try { forceSendCore(service); } @catch (NSException *e) {}
+}
+- (void)forceReceiveMessages {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self forceReceiveMessages]; });
+        return;
+    }
+    id service = currentService;
+    if (!service) { NSLog(@"[WAMsgFixMenu] force-receive noservice"); return; }
+    @try { forceReceiveCore(service); } @catch (NSException *e) {}
+}
+- (void)presentMenu {
+    @try {
+        UIApplication *app = [UIApplication sharedApplication];
+        if (!app) return;
+        id window = ((id(*)(id,SEL))objc_msgSend)(app, sel_registerName("keyWindow"));
+        if (!window) window = app.windows.firstObject;
+        if (!window) { NSLog(@"[WAMsgFixMenu] menu-no-window"); return; }
+        UIViewController *controller = ((UIWindow *)window).rootViewController;
+        while (controller.presentedViewController) controller = controller.presentedViewController;
+        if (!controller) { NSLog(@"[WAMsgFixMenu] menu-no-presenter"); return; }
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"WAMsgFix"
+            message:nil preferredStyle:UIAlertControllerStyleAlert];
+        if (!alert) return;
+        __weak WAMenuTarget *weakSelf = self;
+        [alert addAction:[UIAlertAction actionWithTitle:@"Force Send Messages" style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *action) { [weakSelf forceSendMessages]; }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Force Receive Messages" style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *action) { [weakSelf forceReceiveMessages]; }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        [controller presentViewController:alert animated:YES completion:nil];
+    } @catch (NSException *e) {}
+}
+@end
+
+static void attachMenu(unsigned attempt) {
+    BOOL installed = NO;
+    @try {
+        UIApplication *app = [UIApplication sharedApplication];
+        id window = app ? ((id(*)(id,SEL))objc_msgSend)(app, sel_registerName("keyWindow")) : nil;
+        if (!window && app) window = app.windows.firstObject;
+        if (window) {
+            static char gestureKey;
+            if (objc_getAssociatedObject(window, &gestureKey)) {
+                installed = YES;
+            } else {
+                WAMenuTarget *target = [WAMenuTarget shared];
+                unsigned long touches[] = {2, 3}, taps[] = {2, 1};
+                id last = nil;
+                BOOL ok = YES;
+                for (int i = 0; i < 2 && ok; i++) {
+                    UITapGestureRecognizer *g = [[UITapGestureRecognizer alloc] initWithTarget:target
+                        action:@selector(handleGesture:)];
+                    if (!g) { ok = NO; break; }
+                    g.numberOfTouchesRequired = touches[i];
+                    g.numberOfTapsRequired = taps[i];
+                    g.cancelsTouchesInView = NO;
+                    g.delegate = (id<UIGestureRecognizerDelegate>)target;
+                    [(UIWindow *)window addGestureRecognizer:g];
+                    last = g;
+                }
+                if (ok) {
+                    objc_setAssociatedObject(window, &gestureKey, last, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    NSLog(@"[WAMsgFixMenu] menu-installed");
+                    installed = YES;
+                }
+            }
+        }
+    } @catch (NSException *e) {}
+    if (!installed && attempt < 40) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{ attachMenu(attempt + 1); });
+    }
+}
+static void installMenu(void) {
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidFinishLaunchingNotification
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { attachMenu(0); }];
+    attachMenu(0);
+}
+
+// Seconds before each nudge: 5, 20, 60 and 180 s after a send is first queued.
+static const NSTimeInterval nudgeGaps[] = {5, 15, 40, 120};
+enum { NudgeCount = sizeof(nudgeGaps) / sizeof(nudgeGaps[0]) };
+
+@interface WMFPending : NSObject {
+    @public
+    NSTimeInterval due;
+    unsigned nudges;
+    NSTimeInterval recheck;
+}
+@end
+@implementation WMFPending
+@end
+
+@interface WMFSendMonitor : NSObject {
+    __weak id _service;
+    NSMapTable<id, WMFPending *> *_pending;
+    NSTimer *_timer;
+    NSTimeInterval _nextResume, _nextQueueCheck;
+    BOOL _resume;
+}
+- (instancetype)initWithService:(id)service;
+- (void)evaluate;
+- (void)update:(id)task queued:(BOOL)queued;
+@end
+// Only a real background transition qualifies. Temporary interruptions
+// (Control Centre, permission sheets) still resume normal timer processing.
+static BOOL backgrounded;
+static NSTimeInterval recentReturn = -DBL_MAX;
+static NSHashTable<WMFSendMonitor *> *monitors;
+@implementation WMFSendMonitor
++ (void)observeLifecycle {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        bundles = @[@"net.whatsapp.WhatsApp",
-                    @"net.whatsapp.WhatsApp.ServiceExtension",
-                    @"net.whatsapp.WhatsApp.NotificationExtension",
-                    @"net.whatsapp.WhatsApp.Intents",
-                    @"net.whatsapp.WhatsApp.ShareExtension",
-                    @"net.whatsapp.WhatsApp.WidgetExtension",
-                    @"net.whatsapp.WhatsApp.BroadcastUploadExtension"];
+        monitors = [NSHashTable weakObjectsHashTable];
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserver:self selector:@selector(background:)
+                       name:@"UIApplicationDidEnterBackgroundNotification" object:nil];
+        [center addObserver:self selector:@selector(wake:)
+                       name:@"UIApplicationDidBecomeActiveNotification" object:nil];
     });
-    return [bundles containsObject:bundle];
+}
++ (void)background:(NSNotification *)note {
+    backgrounded = YES;
+    for (WMFSendMonitor *m in monitors.allObjects) {
+        [m->_timer invalidate];
+        m->_timer = nil;
+    }
+}
++ (void)wake:(NSNotification *)note {
+    BOOL returned = backgrounded;
+    backgrounded = NO;
+    if (returned) recentReturn = NSProcessInfo.processInfo.systemUptime;
+    for (WMFSendMonitor *m in monitors.allObjects) {
+        m->_resume = returned;
+        [m evaluate];
+    }
+}
+- (instancetype)initWithService:(id)service {
+    if ((self = [super init])) {
+        _service = service;
+        _pending = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory |
+                    NSPointerFunctionsObjectPointerPersonality valueOptions:NSPointerFunctionsStrongMemory];
+        [monitors addObject:self];
+        // A first send may be the first time we see the service after returning.
+        _resume = NSProcessInfo.processInfo.systemUptime - recentReturn <= 5;
+    }
+    return self;
+}
+- (void)evaluate {
+    [_timer invalidate];
+    _timer = nil;
+    id service = _service;
+    if (!service || backgrounded || !active()) return;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime, next = DBL_MAX;
+    BOOL resume = _resume && now >= _nextResume;
+    _resume = NO;
+    if (resume) _nextResume = now + 10;
+    BOOL nudge = NO;
+    for (id item in _pending) {
+        WMFPending *state = [_pending objectForKey:item];
+        if (!state) continue;
+        if (resume) {
+            nudge = YES;
+            state->recheck = now + 2;
+        }
+        if (state->recheck > 0) {
+            if (state->recheck <= now) {
+                state->recheck = 0;
+                nudge = YES;
+            } else {
+                next = MIN(next, state->recheck);
+            }
+        }
+        if (state->nudges >= NudgeCount) continue;
+        if (state->due <= now) {
+            if (now < _nextQueueCheck && !nudge) {
+                next = MIN(next, _nextQueueCheck);
+                continue;
+            }
+            nudge = YES;
+            if (++state->nudges >= NudgeCount) continue;
+            state->due = now + nudgeGaps[state->nudges];
+        }
+        if (state->due < next) next = state->due;
+    }
+    if (next != DBL_MAX) {
+        __weak WMFSendMonitor *weakSelf = self;
+        _timer = [NSTimer timerWithTimeInterval:next - now repeats:NO block:^(NSTimer *timer) {
+            [weakSelf evaluate];
+        }];
+        [[NSRunLoop mainRunLoop] addTimer:_timer forMode:NSRunLoopCommonModes];
+    }
+    // One refresh covers every message that is due.
+    if (nudge) _nextQueueCheck = now + 2;
+    if (resume || nudge) refresh(service, nudge);
+}
+- (void)update:(id)task queued:(BOOL)queued {
+    if (queued) {
+        if ([_pending objectForKey:task]) return;
+        WMFPending *state = [WMFPending new];
+        state->due = NSProcessInfo.processInfo.systemUptime + nudgeGaps[0];
+        [_pending setObject:state forKey:task];
+    } else {
+        [_pending removeObjectForKey:task];
+    }
+    [self evaluate];
+}
+@end
+
+static void record(id service, id task, BOOL queued) {
+    if (!task) return;
+    static char monitorKey;
+    __weak id weakService = service, weakTask = task;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id owner = weakService, item = weakTask;
+        if (!owner || (!item && queued)) return;
+        WMFSendMonitor *monitor = objc_getAssociatedObject(owner, &monitorKey);
+        if (!monitor && queued) {
+            monitor = [[WMFSendMonitor alloc] initWithService:owner];
+            objc_setAssociatedObject(owner, &monitorKey, monitor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (item) [monitor update:item queued:queued];
+        else [monitor evaluate];
+    });
+}
+static void (*enqueue)(id,SEL,id);
+static void (*complete)(id,SEL,id,BOOL);
+static void (*fail)(id,SEL,id,long,id);
+static void (*loadOriginal)(id,SEL);
+// Persisted tasks reloaded at launch or after a restart are not seen by the
+// enqueue hooks. Calls made by our own Force Send/Receive are not echoed; other
+// reloads wake the receive path, throttled to once per 60 s.
+static void onLoadPending(id obj, SEL cmd) {
+    currentService = obj;
+    loadOriginal(obj, cmd);
+    if (forcing > 0) return;
+    __weak id weakOwner = obj;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id owner = weakOwner;
+        if (!owner) return;
+        static CFAbsoluteTime lastLoadReceive;
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (lastLoadReceive > 0 && now - lastLoadReceive < 60.0) return;
+        lastLoadReceive = now;
+        @try { forceReceiveCore(owner); } @catch (NSException *e) {}
+    });
+}
+static void onEnqueue(id obj, SEL cmd, id task) {
+    currentService = obj;
+    record(obj, task, YES);
+    enqueue(obj, cmd, task);
+}
+static void onComplete(id obj, SEL cmd, id task, BOOL ok) {
+    currentService = obj;
+    record(obj, task, NO);
+    complete(obj, cmd, task, ok);
+}
+static void onFail(id obj, SEL cmd, id task, long reason, id detail) {
+    currentService = obj;
+    record(obj, task, NO);
+    fail(obj, cmd, task, reason, detail);
 }
 
-// ---- 1.0.3 send watchdog (main app only) ------------------------------------
-enum { WatchdogIntervalSeconds=30, WatchdogThresholdSeconds=180 };
-static os_unfair_lock watchdogLock=OS_UNFAIR_LOCK_INIT;
-static long pendingSends=0;
-static CFAbsoluteTime oldestPending=0;
-static BOOL watchdogEpisode=NO;
-static BOOL watchdogArmed=NO;
-static __weak id messagingService=nil;
-static void (*originalEnqueue)(id,SEL,id);
-static void (*originalComplete)(id,SEL,id,BOOL);
-static void (*originalFail)(id,SEL,id,long,id);
+// WhatsApp 25.1.80 drops its connection whenever a sent message goes 20 seconds
+// without a server ack, then reconnects and sends it again. If acks are slow this
+// repeats and the clock never clears. Allow 40 seconds
+// after a timeout, no more, so a dead connection is still replaced quickly.
+// Any ack resets it to 20 s.
+enum { AckTimeout = 20, MaxDoublings = 1 };
+@interface WMFAckWait : NSObject {
+    @public
+    BOOL armed;
+    int connection;
+    unsigned generation, timeouts;
+    unsigned long acks;
+}
+@end
+@implementation WMFAckWait
+@end
 
-static void noteEnqueued(void) {
-    os_unfair_lock_lock(&watchdogLock);
-    CFAbsoluteTime now=CFAbsoluteTimeGetCurrent();
-    if (pendingSends<=0) oldestPending=now;
-    pendingSends++;
-    os_unfair_lock_unlock(&watchdogLock);
+// Main queue only.
+static WMFAckWait *ackWait(id service) {
+    static char key;
+    WMFAckWait *wait = objc_getAssociatedObject(service, &key);
+    if (!wait) {
+        wait = [WMFAckWait new];
+        objc_setAssociatedObject(service, &key, wait, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return wait;
 }
-static void noteFinished(void) {
-    os_unfair_lock_lock(&watchdogLock);
-    if (pendingSends>0) pendingSends--;
-    if (pendingSends<=0) { pendingSends=0; oldestPending=0; }
-    os_unfair_lock_unlock(&watchdogLock);
+static void onMain(dispatch_block_t block) {
+    if (NSThread.isMainThread) block();
+    else dispatch_async(dispatch_get_main_queue(), block);
 }
-static void enqueueHook(id self,SEL _cmd,id task) {
-    @try { noteEnqueued(); if (!messagingService) messagingService=self; } @catch (NSException *e) {}
-    if (originalEnqueue) originalEnqueue(self,_cmd,task);
-}
-static void completeHook(id self,SEL _cmd,id task,BOOL success) {
-    @try { noteFinished(); } @catch (NSException *e) {}
-    if (originalComplete) originalComplete(self,_cmd,task,success);
-}
-static void failHook(id self,SEL _cmd,id task,long reason,id e2e) {
-    @try { noteFinished(); } @catch (NSException *e) {}
-    if (originalFail) originalFail(self,_cmd,task,reason,e2e);
-}
-static BOOL appInForeground(void) {
-    @try {
-        Class ui=objc_getClass("UIApplication");
-        if (!ui) return YES;
-        id app=((id(*)(id,SEL))objc_msgSend)((id)ui,sel_registerName("sharedApplication"));
-        if (!app) return YES;
-        long state=((long(*)(id,SEL))objc_msgSend)(app,sel_registerName("applicationState"));
-        return state==0; // UIApplicationStateActive
-    } @catch (NSException *e) { return YES; }
-}
-static void watchdogTick(void);
-static void watchdogSchedule(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)WatchdogIntervalSeconds*NSEC_PER_SEC),
-                   dispatch_get_main_queue(),^{ watchdogTick(); });
-}
-static void performRecovery(long pending,double age) {
-    NSString *used=@"none";
-    id service=messagingService;
-    @try {
-        if (service && [service respondsToSelector:sel_registerName("bumpAllSendQueues")]) {
-            ((void(*)(id,SEL))objc_msgSend)(service,sel_registerName("bumpAllSendQueues"));
-            used=@"bumpAllSendQueues";
+static void armAckTimeout(id service) {
+    id<WMFService> conn = connectionOf(service);
+    if (![conn isConnected] || ![(id<WMFService>)service hasPendingSendTask]) return;
+    WMFAckWait *wait = ackWait(service);
+    int connection = [conn connectionId];
+    // A timer left over from an earlier connection is replaced.
+    if (wait->armed && wait->connection == connection) return;
+    wait->armed = YES;
+    wait->connection = connection;
+    unsigned generation = ++wait->generation;
+    unsigned long acks = wait->acks;
+    int64_t delay = (int64_t)AckTimeout << MIN(wait->timeouts, (unsigned)MaxDoublings);
+    __weak id weakService = service;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        id owner = weakService;
+        if (!owner) return;
+        WMFAckWait *current = ackWait(owner);
+        if (current->generation != generation) return;
+        current->armed = NO;
+        id<WMFService> live = connectionOf(owner);
+        // Sending again after a reconnect arms a new timer.
+        if (![live isConnected]) return;
+        if (![(id<WMFService>)owner hasPendingSendTask]) {
+            current->timeouts = 0;
+            return;
         }
-    } @catch (NSException *e) {}
-    @try {
-        id conn=nil;
-        if (service) conn=[service valueForKey:@"xmppConnection"];
-        if (conn && [conn respondsToSelector:sel_registerName("checkConnection")]) {
-            ((void(*)(id,SEL))objc_msgSend)(conn,sel_registerName("checkConnection"));
-            used=[used isEqualToString:@"none"]?@"checkConnection":[used stringByAppendingString:@"+checkConnection"];
+        if ([live connectionId] != connection || current->acks != acks) {
+            armAckTimeout(owner);
+            return;
         }
-    } @catch (NSException *e) {}
-    NSLog(@"[WAMsgFix] watchdog: stuck send detected (pending=%ld oldest=%.0fs) -> recovery %@",pending,age,used);
+        if (current->timeouts < MaxDoublings) current->timeouts++;
+        [live disconnect];
+    });
 }
-static void watchdogTick(void) {
-    @try {
-        os_unfair_lock_lock(&watchdogLock);
-        long pending=pendingSends;
-        CFAbsoluteTime oldest=oldestPending;
-        os_unfair_lock_unlock(&watchdogLock);
-        double age=(pending>0 && oldest>0)?(CFAbsoluteTimeGetCurrent()-oldest):0;
-        if (pending<=0) {
-            if (watchdogEpisode) { watchdogEpisode=NO; NSLog(@"[WAMsgFix] watchdog: send queue clear"); }
-        } else if (!watchdogEpisode && age>=WatchdogThresholdSeconds && appInForeground()) {
-            watchdogEpisode=YES;
-            performRecovery(pending,age);
-        }
-    } @catch (NSException *e) {}
-    watchdogSchedule();
-}
-static void installWatchdogHooks(unsigned attempt) {
-    if (watchdogArmed) return;
-    Class cls=objc_getClass("WAMessagingService");
-    SEL selEnqueue=sel_registerName("enqueueSendTask:");
-    SEL selComplete=sel_registerName("completeSendTask:sendSuccess:");
-    SEL selFail=sel_registerName("failSendTask:reason:e2eFailureReason:");
-    Method mEnqueue=cls?class_getInstanceMethod(cls,selEnqueue):NULL;
-    Method mComplete=cls?class_getInstanceMethod(cls,selComplete):NULL;
-    Method mFail=cls?class_getInstanceMethod(cls,selFail):NULL;
-    if (!mEnqueue || !mComplete || !mFail) {
-        if (attempt+1<30) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,500*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ installWatchdogHooks(attempt+1); });
-        } else {
-            NSLog(@"[WAMsgFix] watchdog not armed: send-task methods unavailable");
-        }
+static void (*startTimeout)(id,SEL);
+static void (*serverAck)(id,SEL,id,id,id,long);
+static void onStartTimeout(id obj, SEL cmd) {
+    id conn = connectionOf(obj);
+    Class cls = conn ? object_getClass(conn) : Nil;
+    // Anything unfamiliar keeps WhatsApp's own timer.
+    if (!cls || !matches(class_getInstanceMethod(cls, @selector(isConnected)), "B16@0:8") ||
+        !matches(class_getInstanceMethod(cls, @selector(connectionId)), "i16@0:8") ||
+        !matches(class_getInstanceMethod(cls, @selector(disconnect)), "v16@0:8")) {
+        startTimeout(obj, cmd);
         return;
     }
-    const char *te=method_getTypeEncoding(mEnqueue),*tc=method_getTypeEncoding(mComplete),*tf=method_getTypeEncoding(mFail);
-    if (!te || !tc || !tf || strcmp(te,"v24@0:8@16") || strcmp(tc,"v28@0:8@16B24") || strcmp(tf,"v40@0:8@16q24@32")) {
-        NSLog(@"[WAMsgFix] watchdog not armed: this WhatsApp version is not compatible");
-        return;
-    }
-    IMP ie=method_getImplementation(mEnqueue),ic=method_getImplementation(mComplete),ifail=method_getImplementation(mFail);
-    if (ie && ie!=(IMP)enqueueHook) { originalEnqueue=(void(*)(id,SEL,id))ie; method_setImplementation(mEnqueue,(IMP)enqueueHook); }
-    if (ic && ic!=(IMP)completeHook) { originalComplete=(void(*)(id,SEL,id,BOOL))ic; method_setImplementation(mComplete,(IMP)completeHook); }
-    if (ifail && ifail!=(IMP)failHook) { originalFail=(void(*)(id,SEL,id,long,id))ifail; method_setImplementation(mFail,(IMP)failHook); }
-    if (!originalEnqueue || !originalComplete || !originalFail) {
-        NSLog(@"[WAMsgFix] watchdog not armed: hook install failed");
-        return;
-    }
-    watchdogArmed=YES;
-    NSLog(@"[WAMsgFix] watchdog armed (hook-based, interval %ds, threshold %ds)",WatchdogIntervalSeconds,WatchdogThresholdSeconds);
-    NSLog(@"[WAMsgFix] watchdog: dry-run pending=0 oldest=0s");
-    watchdogSchedule();
+    onMain(^{ armAckTimeout(obj); });
+}
+static void onServerAck(id obj, SEL cmd, id message, id device, id date, long error) {
+    onMain(^{
+        WMFAckWait *wait = ackWait(obj);
+        wait->acks++;
+        if (!wait->timeouts) return;
+        // Do not leave a lengthened timer running for the next message.
+        wait->timeouts = 0;
+        wait->armed = NO;
+        wait->generation++;
+    });
+    serverAck(obj, cmd, message, device, date, error);
+    onMain(^{ armAckTimeout(obj); });
 }
 
-// Runs only on the main queue. Schedule one retry at a time.
-static void install(unsigned attempt) {
-    if (original) return;
-    static const char *types="q32@0:8@16q24";
-    Class cls=objc_getClass("WAABProperties");
-    SEL sel=sel_registerName("integerForKey:defaultValue:");
-    Method method=cls?class_getInstanceMethod(cls,sel):NULL;
-    if (!method) {
-        // Retry every 500 ms from construction, up to 15 seconds (30 attempts).
-        if (attempt + 1 < 30) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
-                           dispatch_get_main_queue(), ^{ install(attempt + 1); });
-        } else {
-            NSLog(@"[WAMsgFix] not installed: method unavailable after 30 attempts");
+// A missing method may appear later. Incompatible signatures are left untouched.
+static BOOL installToken(void) {
+    Class cls = objc_getClass("WAABProperties");
+    SEL sel = sel_registerName("integerForKey:defaultValue:");
+    Method m = cls ? class_getInstanceMethod(cls, sel) : NULL;
+    if (!m) return NO;
+    if (!matches(m,"q32@0:8@16q24")) return YES;
+    IMP current = method_getImplementation(m);
+    if (!current || current == (IMP)integerForKey) return YES;
+    original = (__typeof__(original))current;
+    class_replaceMethod(cls, sel, (IMP)integerForKey, method_getTypeEncoding(m));
+    return YES;
+}
+static BOOL installMonitor(void) {
+    [WMFSendMonitor observeLifecycle];
+    Class cls = objc_getClass("WAMessagingService");
+    if (!cls) return NO;
+    SEL selectors[] = {sel_registerName("enqueueSendTask:"), sel_registerName("completeSendTask:sendSuccess:"),
+                       sel_registerName("failSendTask:reason:e2eFailureReason:")};
+    const char *types[] = {"v24@0:8@16", "v28@0:8@16B24", "v40@0:8@16q24@32"};
+    IMP hooks[] = {(IMP)onEnqueue, (IMP)onComplete, (IMP)onFail}, prior[3];
+    for (int i=0; i<3; i++) {
+        Method m = class_getInstanceMethod(cls, selectors[i]);
+        if (!m) return NO;
+        if (!matches(m, types[i])) return YES;
+        prior[i] = method_getImplementation(m);
+        if (!prior[i] || prior[i] == hooks[i]) return YES;
+    }
+    enqueue = (__typeof__(enqueue))prior[0];
+    complete = (__typeof__(complete))prior[1];
+    fail = (__typeof__(fail))prior[2];
+    for (int i=2; i>=0; i--) class_replaceMethod(cls, selectors[i], hooks[i], types[i]);
+    // Optional: asyncLoadPendingMessages (v16@0:8) wakes the receive path.
+    SEL loadSel = sel_registerName("asyncLoadPendingMessages");
+    Method loadMethod = class_getInstanceMethod(cls, loadSel);
+    if (loadMethod && matches(loadMethod, "v16@0:8")) {
+        IMP current = method_getImplementation(loadMethod);
+        if (current && current != (IMP)onLoadPending) {
+            loadOriginal = (__typeof__(loadOriginal))current;
+            class_replaceMethod(cls, loadSel, (IMP)onLoadPending, "v16@0:8");
         }
-        return;
     }
-    const char *found=method_getTypeEncoding(method);
-    if (!found || strcmp(found,types)) {
-        NSLog(@"[WAMsgFix] not installed: this WhatsApp version is not compatible");
-        return;
-    }
-    IMP current=method_getImplementation(method);
-    if (!current || current==(IMP)integerForKey) return;
-    original=(long(*)(id,SEL,id,long))current;
-    class_replaceMethod(cls,sel,(IMP)integerForKey,types);
-    NSLog(@"[WAMsgFix] installed");
-    if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"net.whatsapp.WhatsApp"]) {
-        installWatchdogHooks(0);
+    return YES;
+}
+static BOOL installAckTimeout(void) {
+    Class cls = objc_getClass("WAMessagingService");
+    if (!cls) return NO;
+    // Newer builds already lengthen the wait themselves.
+    Class props = objc_getClass("WAABProperties");
+    if (props && class_getInstanceMethod(props, sel_registerName("ios_message_ack_timeout_max_doublings"))) return YES;
+    SEL start = sel_registerName("startMessageTimeoutTimerIfNeeded");
+    SEL ack = sel_registerName("didReceiveServerAckForMessageID:deviceJID:onDate:serverErrorCode:");
+    Method startMethod = class_getInstanceMethod(cls, start), ackMethod = class_getInstanceMethod(cls, ack);
+    if (!startMethod || !ackMethod) return NO;
+    if (!matches(startMethod, "v16@0:8") || !matches(ackMethod, "v48@0:8@16@24@32q40") ||
+        !class_getInstanceVariable(cls, "_xmppConnection") ||
+        !matches(class_getInstanceMethod(cls, @selector(hasPendingSendTask)), "B16@0:8")) return YES;
+    if (method_getImplementation(startMethod) == (IMP)onStartTimeout) return YES;
+    startTimeout = (__typeof__(startTimeout))method_getImplementation(startMethod);
+    serverAck = (__typeof__(serverAck))method_getImplementation(ackMethod);
+    class_replaceMethod(cls, ack, (IMP)onServerAck, "v48@0:8@16@24@32q40");
+    class_replaceMethod(cls, start, (IMP)onStartTimeout, "v16@0:8");
+    return YES;
+}
+static void install(unsigned attempt, BOOL needToken, BOOL needMonitor, BOOL needAck) {
+    if (needToken) needToken = !installToken();
+    if (needMonitor) needMonitor = !installMonitor();
+    if (needAck) needAck = !installAckTimeout();
+    // One bounded chain, starting immediately and backing off for late loaders.
+    static const int delays[] = {100, 200, 400, 800, 1500, 4000, 8000};
+    if ((needToken || needMonitor || needAck) && attempt < sizeof(delays)/sizeof(delays[0])) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delays[attempt]*NSEC_PER_MSEC),
+                       dispatch_get_main_queue(), ^{ install(attempt+1, needToken, needMonitor, needAck); });
     }
 }
 __attribute__((constructor)) static void start(void) {
     @autoreleasepool {
-        if (!supportedBundle(NSBundle.mainBundle.bundleIdentifier)) return;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,500*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ install(0); });
+        NSString *bundle = NSBundle.mainBundle.bundleIdentifier;
+        NSArray *supported = @[
+            @"net.whatsapp.WhatsApp",
+            @"net.whatsapp.WhatsApp.ServiceExtension",
+            @"net.whatsapp.WhatsApp.NotificationExtension",
+            @"net.whatsapp.WhatsApp.Intents",
+            @"net.whatsapp.WhatsApp.ShareExtension",
+            @"net.whatsapp.WhatsApp.WidgetExtension",
+            @"net.whatsapp.WhatsApp.BroadcastUploadExtension"
+        ];
+        if (!bundle || ![supported containsObject:bundle]) return;
+        BOOL messenger = [bundle isEqualToString:@"net.whatsapp.WhatsApp"];
+        install(0, YES, messenger, messenger);
+        if (messenger) { installMenu(); installAutoRecover(); }
     }
 }
