@@ -116,3 +116,11 @@ iOS 14.3 device has no `/usr/bin/log`; WhatsApp AppGroup log files cap at 1 MB. 
 - 1.0.11: mid-session enqueue check + retries; crashed same way (`beginForced+352`).
 - 1.0.12: **safe recovery only** — no disconnect/connect anywhere in forced/auto paths, no retries; loaders/bump/per-chat/kick + 1 s rebump; auto `stuck=1 safe-recover`; explicit Restart WhatsApp menu (exit(0) after 0.5 s); upstream token clamp + ack timeout kept.
 - Repo: https://github.com/MasterShivnath007/WAMsgFix (v1.0.12 release: rootful + rootless).
+
+## 2026-12-26: 1.0.13 auto-restart via root daemon
+
+- Phone IP now **192.168.0.4** (changes; verify reachability with ping before ssh, e.g. `ping -c 2 192.168.0.4`, then `ssh root@192.168.0.4`).
+- Root LaunchDaemon `/Library/LaunchDaemons/com.wamsgfix.autorestart.plist` + `/usr/libexec/wamsgfix-restart.sh` (755): `WatchPaths` triggers on `/var/mobile/Containers/Shared/AppGroup/69D6DF40-B433-4B79-84BD-3A2384B3BB92/wamsgfix_restart_request`; on trigger removes the file, kills WhatsApp + ServiceExtension (`killall -9`), `sleep 2`, then `/usr/bin/uiopen --bundleid net.whatsapp.WhatsApp`; logs `/var/log/wamsgfix-restart.log`.
+- Tweak 1.0.13 writes the trigger after safe recovery leaves the queue stuck (one-shot 7 s recheck), with 10 s / 3-in-180 s cooldown; menu **Restart WhatsApp** uses the trigger (`exit(0)` after 1.5 s fallback), Force Send/Receive fall back to the trigger when still stuck. Test selector `+[WAMenuTarget testRestartTrigger]`.
+- Verified: trigger `10:03:21` -> daemon relaunched `10:03:24` -> WhatsApp PID 56117 -> 56445 stable, no crash (`/var/log/wamsgfix-restart.log`: `trigger-start` / `relaunched rc=0`).
+- Daemon files must be reinstalled on re-jailbreak/reinstall; keep copies in repo `autorestart/` (`com.wamsgfix.autorestart.plist`, `wamsgfix-restart.sh` 755) and note the auto-restart daemon requirement in README.

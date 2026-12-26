@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.wamsgfix.autorestart</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>/usr/libexec/wamsgfix-restart.sh</string>
+	</array>
+	<key>WatchPaths</key>
+	<array>
+		<string>/var/mobile/Containers/Shared/AppGroup/69D6DF40-B433-4B79-84BD-3A2384B3BB92/wamsgfix_restart_request</string>
+	</array>
+	<key>ThrottleInterval</key>
+	<integer>1</integer>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>StandardOutPath</key>
+	<string>/var/log/wamsgfix-autorestart.out</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/wamsgfix-autorestart.out</string>
+</dict>
+</plist>

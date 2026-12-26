@@ -1,8 +1,12 @@
-// WAMsgFix 1.0.12 - ordinary messages stuck on one tick, WhatsApp Messenger 25.1.80
-// 1.0.12 (local fork): upstream 1.0.8 unchanged (token clamp, ack timeout, 7 bundles)
-// plus a main-app gesture menu (Force Send Messages / Force Receive Messages /
-// Restart WhatsApp / Cancel), throttled one-shot foreground recovery and an enqueue-
-// triggered one-shot check 4 s after a send is queued.
+// WAMsgFix 1.0.13 - ordinary messages stuck on one tick, WhatsApp Messenger 25.1.80
+// 1.0.13 (local fork): 1.0.12 unchanged (token clamp, ack timeout, 7 bundles,
+// gesture menu, safe loaders/bumps, never disconnects) plus automatic restart:
+// after safe recovery, if the send queue is still stuck ~7 s later, a one-shot
+// main-queue check writes a trigger file for the root LaunchDaemon
+// (wamsgfix_restart_request), which kills WhatsApp+ServiceExtension, waits 2 s
+// and reopens WhatsApp. Manual "Restart WhatsApp" writes the same trigger; it
+// falls back to exit(0) after 1.5 s if the file cannot be written. Cooldown:
+// >= 10 s between triggers and at most 3 in 180 s (menu/test bypass).
 // 1.0.9-1.0.11 forced XMPP disconnect/connect chains crashed with SIGSEGV ~25 s
 // after a forced disconnect. 1.0.12 never disconnects or reconnects: forced and
 // automatic recovery only run the safe loaders, bumpAllSendQueues, per-chat
@@ -21,6 +25,7 @@
 #import <float.h>
 #include <string.h>
 #include <stdlib.h>
+#include <errno.h>
 
 enum { MinimumVersion=2 };
 static __weak id currentService;
@@ -100,6 +105,53 @@ static int gateOf(id service) {
     return open ? 1 : 0;
 }
 static BOOL hasStuckQueue(id service);
+static void recheckStuckLater(id service, NSString *why, double delay);
+
+// ---- 1.0.13: restart trigger for the root LaunchDaemon (main queue only) ----
+// The daemon watches this file: killall WhatsApp + ServiceExtension, sleep 2, uiopen.
+static NSString *const kRestartTrigger = @"/var/mobile/Containers/Shared/AppGroup/69D6DF40-B433-4B79-84BD-3A2384B3BB92/wamsgfix_restart_request";
+static NSString *const kRestartStampsKey = @"WAMsgFixRestartTriggerTimes";
+static BOOL requestRestartOnMain(NSString *why) {
+    int gate = currentService ? gateOf(currentService) : 0;
+    BOOL bypass = [why isEqualToString:@"menu"] || [why isEqualToString:@"test"];
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSArray *saved = [defaults arrayForKey:kRestartStampsKey];
+    NSMutableArray *stamps = [NSMutableArray array];
+    NSUInteger first = saved.count > 32 ? saved.count - 32 : 0;
+    for (NSUInteger i = first; i < saved.count; i++) {
+        id v = [saved objectAtIndex:i];
+        if ([v isKindOfClass:NSNumber.class]) [stamps addObject:v];
+    }
+    double last = stamps.count ? [(NSNumber *)stamps.lastObject doubleValue] : 0;
+    int recent = 0;
+    for (NSNumber *v in stamps) if (now - v.doubleValue < 180.0) recent++;
+    NSLog(@"[WAMsgFixMenu] restart-trigger why=%@ gate=%d", why, gate);
+    if (!bypass && ((last > 0 && now - last < 10.0) || recent >= 3)) {
+        NSLog(@"[WAMsgFixMenu] restart-trigger-suppressed why=%@ recent=%d", why, recent);
+        return NO;
+    }
+    [stamps addObject:@(now)];
+    while (stamps.count > 32) [stamps removeObjectAtIndex:0];
+    [defaults setObject:stamps forKey:kRestartStampsKey];
+    FILE *f = fopen(kRestartTrigger.fileSystemRepresentation, "w");
+    if (!f) {
+        NSLog(@"[WAMsgFixMenu] restart-trigger-failed errno=%d", errno);
+        return NO;
+    }
+    fputs("restart\n", f);
+    fclose(f);
+    return YES;
+}
+static BOOL requestRestart(NSString *why) {
+    if (!why) why = @"unknown";
+    if (!NSThread.isMainThread) {
+        __block BOOL written = NO;
+        dispatch_sync(dispatch_get_main_queue(), ^{ written = requestRestartOnMain(why); });
+        return written;
+    }
+    return requestRestartOnMain(why);
+}
 // (a) 1.0.12: forced and automatic recovery never disconnect, reconnect or
 // otherwise manipulate the XMPP connection. They run only the safe sequence
 // below (loaders, bumpAllSendQueues, per-chat bump, optional dequeue kick and
@@ -211,6 +263,10 @@ static void forceFinish(id service, BOOL send) {
     } else {
         NSLog(@"[WAMsgFixMenu] force-receive q=%lu gate=%d", (unsigned long)queues, gateOf(service));
     }
+    // 1.0.13: one-shot re-check 7 s later; if still stuck, trigger the restart.
+    BOOL still = NO;
+    @try { still = hasStuckQueue(service); } @catch (NSException *e) {}
+    if (still) recheckStuckLater(service, send ? @"force-send" : @"force-receive", 7.0);
 }
 // Enqueue-triggered recovery: one pending check at a time, >= 10 s between
 // checks, 4 s after an ordinary send is queued. If the check finds a stuck
@@ -239,7 +295,10 @@ static void enqueueCheck(id service) {
     @try { forceReceiveCore(service); } @catch (NSException *e) {}
     BOOL still = NO;
     @try { still = hasStuckQueue(service); } @catch (NSException *e) {}
-    if (still) NSLog(@"[WAMsgFixMenu] enqueue-check still-stuck gate=%d", gateOf(service));
+    if (still) {
+        NSLog(@"[WAMsgFixMenu] enqueue-check still-stuck gate=%d", gateOf(service));
+        recheckStuckLater(service, @"enqueue", 7.0);
+    }
 }
 static void scheduleEnqueueCheck(id service) {
     if (!service || enqueueCheckPending) return;
@@ -303,6 +362,24 @@ static BOOL hasStuckQueue(id service) {
     } @catch (NSException *e) {}
     return NO;
 }
+// One-shot main-queue re-check after safe recovery. No polling: if the queue is
+// still stuck at the check, write the restart trigger and stop.
+static void recheckStuckLater(id service, NSString *why, double delay) {
+    if (!service) return;
+    __weak id weakService = service;
+    NSString *reason = [why copy];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        id owner = weakService;
+        if (!owner || !active()) return;
+        BOOL still = NO;
+        @try { still = hasStuckQueue(owner); } @catch (NSException *e) {}
+        int gate = gateOf(owner);
+        if (!still) { NSLog(@"[WAMsgFixMenu] recheck clear why=%@ gate=%d", reason, gate); return; }
+        NSLog(@"[WAMsgFixMenu] still-stuck-gate gate=%d restarting", gate);
+        requestRestart(reason);
+    });
+}
 static CFAbsoluteTime lastAutoRecover;
 static void autoRecover(NSString *why) {
     if (!NSThread.isMainThread) {
@@ -325,7 +402,11 @@ static void autoRecover(NSString *why) {
         @try { forceReceiveCore(service); } @catch (NSException *e) {}
         BOOL still = NO;
         @try { still = hasStuckQueue(service); } @catch (NSException *e) {}
-        if (still) NSLog(@"[WAMsgFixMenu] auto %@ still-stuck gate=%d", why, gateOf(service));
+        if (still) {
+            NSLog(@"[WAMsgFixMenu] auto %@ still-stuck gate=%d", why, gateOf(service));
+            // launch runs 3 s after install, so 7 s here = ~10 s settle before trigger.
+            recheckStuckLater(service, why, 7.0);
+        }
         return;
     }
     NSLog(@"[WAMsgFixMenu] auto %@ stuck=0 gate=%d", why, gate);
@@ -347,6 +428,7 @@ static void installAutoRecover(void) {
 - (void)forceSendMessages;
 - (void)forceReceiveMessages;
 - (void)restartWhatsApp;
++ (void)testRestartTrigger;
 - (BOOL)gestureRecognizer:(id)gesture shouldRecognizeSimultaneouslyWithGestureRecognizer:(id)other;
 @end
 @implementation WAMenuTarget
@@ -381,12 +463,22 @@ static void installAutoRecover(void) {
     if (!service) { NSLog(@"[WAMsgFixMenu] force-receive noservice"); return; }
     @try { forceReceiveCore(service); } @catch (NSException *e) {}
 }
-// Explicit last-resort tap only (never automatic): exit after 0.5 s so the next
-// launch starts WhatsApp clean. Does not touch the database or the queue.
+// Explicit tap only (bypasses cooldown): write the restart trigger for the root
+// LaunchDaemon; if the trigger file cannot be written, fall back to exit(0)
+// after 1.5 s. Does not touch the database or the queue.
 - (void)restartWhatsApp {
-    NSLog(@"[WAMsgFixMenu] menu-restart");
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self restartWhatsApp]; });
+        return;
+    }
+    NSLog(@"[WAMsgFixMenu] menu-restart trigger");
+    if (requestRestart(@"menu")) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ exit(0); });
+}
+// Frida test hook: same path as an automatic trigger, bypassing cooldown caps.
++ (void)testRestartTrigger {
+    requestRestart(@"test");
 }
 - (void)presentMenu {
     @try {
