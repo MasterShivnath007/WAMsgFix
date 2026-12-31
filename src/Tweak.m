@@ -1,17 +1,32 @@
-// WAMsgFix 1.0.13 - ordinary messages stuck on one tick, WhatsApp Messenger 25.1.80
-// 1.0.13 (local fork): 1.0.12 unchanged (token clamp, ack timeout, 7 bundles,
-// gesture menu, safe loaders/bumps, never disconnects) plus automatic restart:
-// after safe recovery, if the send queue is still stuck ~7 s later, a one-shot
-// main-queue check writes a trigger file for the root LaunchDaemon
-// (wamsgfix_restart_request), which kills WhatsApp+ServiceExtension, waits 2 s
-// and reopens WhatsApp. Manual "Restart WhatsApp" writes the same trigger; it
-// falls back to exit(0) after 1.5 s if the file cannot be written. Cooldown:
-// >= 10 s between triggers and at most 3 in 180 s (menu/test bypass).
-// 1.0.9-1.0.11 forced XMPP disconnect/connect chains crashed with SIGSEGV ~25 s
-// after a forced disconnect. 1.0.12 never disconnects or reconnects: forced and
-// automatic recovery only run the safe loaders, bumpAllSendQueues, per-chat
-// bumpSendQueueWithChatJID: and a single dequeueTaskForMessageSend kick with a
-// 1 s rebump. "Restart WhatsApp" is the explicit last-resort menu action.
+// WAMsgFix 1.0.18 - ordinary messages stuck on one tick, WhatsApp Messenger 25.1.80
+// 1.0.18 (receive stall): offline-resume episodes with a large backlog stall
+// after exactly 1 stanza (preview 58-89, received 1/58..., timeout ~30 s,
+// state stays FetchOffline, nothing is delivered). WAAdaptivePullModeHandler
+// does not exist on this account (adaptive AB keys unset, handler nil), so the
+// client never requests the next offline batch. 1.0.18 hooks the ObjC preview
+// delegate (xmppStream:didReceiveOfflinePreviewMetrics:); if the episode shows
+// no progress between +3 s and +5 s checks (processed<preview, no completion)
+// it sends one offline batch request (factory count=200) on the connection xmppQueue,
+// exactly as fetchMoreStanzasFromServerIfNeeded does in adaptive mode. The
+// send fast path does the same batch request before forcing state 4 when an
+// offline resume is incomplete, so a send during the stall cannot strand the
+// pending incoming batch on the server. No restart/disconnect, no DB edits,
+// counts only. +[WAMenuTarget testRecvNudge] and +[WAMenuTarget
+// testSendWhileOffline] fire the same paths for live verification.
+// 1.0.15 (local fork): detection fix. gateStuck also counts gate==0 with
+// hasPendingSendTask; enqueue checks log every skip, run at +4 s and +15 s, and
+// a not-active skip arms a foreground catch-up 2 s after DidBecomeActive.
+// Shared runStuckCheck(why,bypassGate) bounds the check; catch-up bypasses the
+// auto cooldown. 1.0.14 replaces 1.0.13's trigger-file auto-restart with an
+// in-process gate recovery ladder. When the send queue is stuck, up to four
+// main-queue steps run: XMPP state 3 -> 4 via setState:, when the send gate
+// reads 0 set _connectionReady to 1 and resendAllMessages, then the safe
+// loaders/bumpAllSendQueues/per-chat bumps, then a final state/ready/gate/stuck
+// log. Auto recovery has a 60 s throttle; menu/test bypass it. It never
+// disconnects, reconnects, exits, calls enqueueSendTask: or edits the database.
+// 1.0.9-1.0.11 forced disconnect/connect chains crashed with SIGSEGV ~25 s after
+// a forced disconnect. Kept: token clamp, ack timeout, 7 bundles, gesture menu,
+// safe loaders/bumps.
 // No DB edits, no sends, no message content.
 //
 // WhatsApp attaches a reporting token to texts, photos, videos and voice notes.
@@ -26,6 +41,9 @@
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
+// Upstream 2.0 ServiceExtension version reporting (src/Version.m, MIT, 551UK).
+void WMFPrepareVersion(void);
+BOOL WMFInstallVersion(void);
 
 enum { MinimumVersion=2 };
 static __weak id currentService;
@@ -105,52 +123,232 @@ static int gateOf(id service) {
     return open ? 1 : 0;
 }
 static BOOL hasStuckQueue(id service);
+static void recheckStuckLaterMode(id service, NSString *why, double delay, BOOL bypass);
 static void recheckStuckLater(id service, NSString *why, double delay);
-
-// ---- 1.0.13: restart trigger for the root LaunchDaemon (main queue only) ----
-// The daemon watches this file: killall WhatsApp + ServiceExtension, sleep 2, uiopen.
-static NSString *const kRestartTrigger = @"/var/mobile/Containers/Shared/AppGroup/69D6DF40-B433-4B79-84BD-3A2384B3BB92/wamsgfix_restart_request";
-static NSString *const kRestartStampsKey = @"WAMsgFixRestartTriggerTimes";
-static BOOL requestRestartOnMain(NSString *why) {
-    int gate = currentService ? gateOf(currentService) : 0;
-    BOOL bypass = [why isEqualToString:@"menu"] || [why isEqualToString:@"test"];
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSArray *saved = [defaults arrayForKey:kRestartStampsKey];
-    NSMutableArray *stamps = [NSMutableArray array];
-    NSUInteger first = saved.count > 32 ? saved.count - 32 : 0;
-    for (NSUInteger i = first; i < saved.count; i++) {
-        id v = [saved objectAtIndex:i];
-        if ([v isKindOfClass:NSNumber.class]) [stamps addObject:v];
-    }
-    double last = stamps.count ? [(NSNumber *)stamps.lastObject doubleValue] : 0;
-    int recent = 0;
-    for (NSNumber *v in stamps) if (now - v.doubleValue < 180.0) recent++;
-    NSLog(@"[WAMsgFixMenu] restart-trigger why=%@ gate=%d", why, gate);
-    if (!bypass && ((last > 0 && now - last < 10.0) || recent >= 3)) {
-        NSLog(@"[WAMsgFixMenu] restart-trigger-suppressed why=%@ recent=%d", why, recent);
-        return NO;
-    }
-    [stamps addObject:@(now)];
-    while (stamps.count > 32) [stamps removeObjectAtIndex:0];
-    [defaults setObject:stamps forKey:kRestartStampsKey];
-    FILE *f = fopen(kRestartTrigger.fileSystemRepresentation, "w");
-    if (!f) {
-        NSLog(@"[WAMsgFixMenu] restart-trigger-failed errno=%d", errno);
-        return NO;
-    }
-    fputs("restart\n", f);
-    fclose(f);
-    return YES;
+// 1.0.15: a stuck queue, or a closed send gate while a send task is pending.
+static BOOL gateStuck(id service) {
+    if (!service) return NO;
+    BOOL queueStuck = NO;
+    @try { queueStuck = hasStuckQueue(service); } @catch (NSException *e) {}
+    if (queueStuck) return YES;
+    if (gateOf(service) != 0) return NO;
+    IMP f = impFor(service, "hasPendingSendTask", "B16@0:8");
+    if (!f) return NO;
+    BOOL pending = NO;
+    @try { pending = ((BOOL(*)(id,SEL))f)(service, sel_registerName("hasPendingSendTask")); }
+    @catch (NSException *e) { return NO; }
+    return pending;
 }
-static BOOL requestRestart(NSString *why) {
+
+// ---- 1.0.14: in-process send-gate recovery (main queue only) ----
+// Never disconnects, reconnects, exits or calls enqueueSendTask:. It only
+// updates XMPP state/_connectionReady, asks for a resend and runs safe actions.
+static int forcing; // main queue only: inside our own loader calls
+static void processChatQueues(id service, BOOL allowKick,
+                              NSUInteger *bumpedOut, NSUInteger *kickedOut, NSUInteger *queuesOut);
+static Ivar findIvar(Class cls, const char *name) {
+    for (Class c = cls; c; c = class_getSuperclass(c)) {
+        Ivar ivar = class_getInstanceVariable(c, name);
+        if (ivar) return ivar;
+    }
+    return NULL;
+}
+// XMPP state: ivar _state (Q/q/L/l), fallback selector state.
+static long long xmppState(id conn) {
+    if (!conn) return -1;
+    Ivar ivar = findIvar(object_getClass(conn), "_state");
+    const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+    if (ivar && type) {
+        @try {
+            char *base = (char *)(__bridge void *)conn + ivar_getOffset(ivar);
+            if (type[0] == 'Q') return (long long)*(unsigned long long *)base;
+            if (type[0] == 'q') return (long long)*(long long *)base;
+            if (type[0] == 'L') return (long long)*(unsigned long *)base;
+            if (type[0] == 'l') return (long long)*(long *)base;
+        } @catch (NSException *e) {}
+    }
+    SEL sel = sel_registerName("state");
+    Method m = class_getInstanceMethod(object_getClass(conn), sel);
+    const char *enc = m ? method_getTypeEncoding(m) : NULL;
+    IMP f = m ? method_getImplementation(m) : NULL;
+    if (f && enc && (enc[0] == 'Q' || enc[0] == 'q' || enc[0] == 'L' || enc[0] == 'l')) {
+        @try {
+            if (enc[0] == 'Q') return (long long)((unsigned long long(*)(id,SEL))f)(conn, sel);
+            return (long long)((long long(*)(id,SEL))f)(conn, sel);
+        } @catch (NSException *e) {}
+    }
+    return -1;
+}
+// _connectionReady is a single byte (B/c/C) on the service, read by offset.
+static int readyByte(id service) {
+    if (!service) return -1;
+    Ivar ivar = findIvar(object_getClass(service), "_connectionReady");
+    const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+    if (!ivar || !type || !strchr("BcC", type[0])) return -1;
+    @try { return (int)*(unsigned char *)((char *)(__bridge void *)service + ivar_getOffset(ivar)); }
+    @catch (NSException *e) { return -1; }
+}
+static BOOL setReadyByte(id service, int value) {
+    if (!service) return NO;
+    Ivar ivar = findIvar(object_getClass(service), "_connectionReady");
+    const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+    if (!ivar || !type || !strchr("BcC", type[0])) return NO;
+    @try {
+        *(unsigned char *)((char *)(__bridge void *)service + ivar_getOffset(ivar)) = (unsigned char)value;
+        return YES;
+    } @catch (NSException *e) { return NO; }
+}
+// BOOL getter: strict B16@0:8 only.
+static BOOL boolConn(id obj, const char *name) {
+    IMP f = impFor(obj, name, "B16@0:8");
+    if (!f) return NO;
+    @try { return ((BOOL(*)(id,SEL))f)(obj, sel_registerName(name)); }
+    @catch (NSException *e) { return NO; }
+}
+static BOOL setXmppState(id conn, long long state) {
+    SEL sel = sel_registerName("setState:");
+    Method m = class_getInstanceMethod(object_getClass(conn), sel);
+    const char *enc = m ? method_getTypeEncoding(m) : NULL;
+    IMP f = m ? method_getImplementation(m) : NULL;
+    if (!f || !enc || enc[0] != 'v') return NO;
+    // Encoding is v24@0:8Q16 (returns v, self @0, _cmd :8, arg Q16).
+    // The argument type follows the ':' and its frame offset digits.
+    const char *arg = strchr(enc, ':');
+    if (!arg) return NO;
+    arg++;
+    while (*arg >= '0' && *arg <= '9') arg++;
+    if (!strchr("qQiIlL", *arg)) return NO;
+    @try { ((void(*)(id,SEL,long long))f)(conn, sel, state); return YES; }
+    @catch (NSException *e) { return NO; }
+}
+static BOOL databaseLoaded(id service) {
+    Ivar ivar = findIvar(object_getClass(service), "_chatStorage");
+    const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+    if (!ivar || !type || type[0] != '@') return NO;
+    id storage = object_getIvar(service, ivar);
+    return boolConn(storage, "isDatabaseLoaded");
+}
+static BOOL gateRecoverInFlight;
+static CFAbsoluteTime lastGateRecover;
+static void gateRecoverStep(id service, NSString *why, int step);
+static BOOL progressCounts(id conn, long long *prev, long long *recv, long long *proc, long long *compl);
+static BOOL sendOfflineBatch200(id conn, NSString *why);
+static void recoverOfflineOnSend(id conn, NSString *why);
+static void gateRecover(id service, NSString *why, BOOL bypass) {
     if (!why) why = @"unknown";
     if (!NSThread.isMainThread) {
-        __block BOOL written = NO;
-        dispatch_sync(dispatch_get_main_queue(), ^{ written = requestRestartOnMain(why); });
-        return written;
+        __weak id weakService = service;
+        NSString *copy = [why copy];
+        dispatch_async(dispatch_get_main_queue(), ^{ gateRecover(weakService, copy, bypass); });
+        return;
     }
-    return requestRestartOnMain(why);
+    if (!service) { NSLog(@"[WAMsgFixMenu] gate-recover-skip noservice why=%@", why); return; }
+    if (gateRecoverInFlight) { NSLog(@"[WAMsgFixMenu] gate-recover-skip inflight why=%@", why); return; }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (!bypass && lastGateRecover > 0 && now - lastGateRecover < 60.0) {
+        NSLog(@"[WAMsgFixMenu] gate-recover-skip cooldown why=%@", why);
+        return;
+    }
+    BOOL stuck = NO;
+    @try { stuck = gateStuck(service); } @catch (NSException *e) {}
+    if (!stuck) {
+        NSLog(@"[WAMsgFixMenu] gate-recover-skip notstuck why=%@ gate=%d", why, gateOf(service));
+        return;
+    }
+    gateRecoverInFlight = YES;
+    lastGateRecover = now;
+    gateRecoverStep(service, why, 1);
+}
+static void gateRecoverStep(id service, NSString *why, int step) {
+    if (!why) why = @"unknown";
+    if (!NSThread.isMainThread) {
+        __weak id weakService = service;
+        NSString *copy = [why copy];
+        dispatch_async(dispatch_get_main_queue(), ^{ gateRecoverStep(weakService, copy, step); });
+        return;
+    }
+    if (!service) { gateRecoverInFlight = NO; return; }
+    id conn = connectionOf(service);
+    long long state = conn ? xmppState(conn) : -1;
+    int ready = readyByte(service);
+    int gate = gateOf(service);
+    BOOL stuck = NO;
+    @try { stuck = gateStuck(service); } @catch (NSException *e) {}
+    NSLog(@"[WAMsgFixMenu] gate-recover why=%@ step=%d state=%lld ready=%d gate=%d stuck=%d",
+          why, step, state, ready, gate, stuck ? 1 : 0);
+    if (step < 4 && gate == 1 && !stuck) {
+        NSLog(@"[WAMsgFixMenu] gate-recover-done why=%@ step=%d", why, step);
+        gateRecoverInFlight = NO;
+        return;
+    }
+    if (step <= 2) {
+        BOOL prereq = conn && boolConn(conn, "isConnected") &&
+                      boolConn(conn, "isSocketHealthy") && databaseLoaded(service);
+        if (!prereq) {
+            NSLog(@"[WAMsgFixMenu] gate-recover-skip prereq why=%@ step=%d", why, step);
+            gateRecoverInFlight = NO;
+            return;
+        }
+    }
+    __weak id weakService = service;
+    if (step == 1) {
+        double delay = 0;
+        if (state == 3 && conn) {
+            // 1.0.18: if the offline resume still has missing stanzas, request
+            // the rest before opening the gate; otherwise incoming messages
+            // stay on the server after the local state is forced to Connected.
+            @try { recoverOfflineOnSend(conn, why); } @catch (NSException *e) {}
+            delay = [why isEqualToString:@"fast"] ? 0.3 : 2.0;
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ gateRecoverStep(weakService, why, 2); });
+        return;
+    }
+    if (step == 2) {
+        if (!stuck) {
+            NSLog(@"[WAMsgFixMenu] gate-recover-done why=%@ step=%d", why, step);
+            gateRecoverInFlight = NO;
+            return;
+        }
+        double delay = 0;
+        if (gate == 0) {
+            if (ready == 0 && setReadyByte(service, 1))
+                NSLog(@"[WAMsgFixMenu] gate-action setready why=%@", why);
+            else if (ready == 0)
+                NSLog(@"[WAMsgFixMenu] gate-action setready-failed why=%@", why);
+            callZero(service, "resendAllMessages");
+            NSLog(@"[WAMsgFixMenu] gate-action resend-all why=%@", why);
+            delay = [why isEqualToString:@"fast"] ? 0.3 : 2.0;
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ gateRecoverStep(weakService, why, 3); });
+        return;
+    }
+    if (step == 3) {
+        forcing++;
+        @try {
+            callZero(service, "asyncLoadPendingMessagesWhenConnected");
+            callZero(service, "loadPendingMessages");
+        } @catch (NSException *e) {} @finally { forcing--; }
+        @try { callZero(service, "bumpAllSendQueues"); } @catch (NSException *e) {}
+        NSUInteger bumped = 0, kicked = 0, queues = 0;
+        @try { processChatQueues(service, YES, &bumped, &kicked, &queues); } @catch (NSException *e) {}
+        NSLog(@"[WAMsgFixMenu] gate-recover-loaders q=%lu bumped=%lu kicked=%lu why=%@",
+              (unsigned long)queues, (unsigned long)bumped, (unsigned long)kicked, why);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ((int64_t)(([why isEqualToString:@"fast"] ? 0.5 : 3.0) * NSEC_PER_SEC))),
+                       dispatch_get_main_queue(), ^{ gateRecoverStep(weakService, why, 4); });
+        return;
+    }
+    // Step 4: final snapshot, then done/failed and clear in-flight.
+    @try { stuck = gateStuck(service); } @catch (NSException *e) {}
+    conn = connectionOf(service);
+    state = conn ? xmppState(conn) : -1;
+    ready = readyByte(service);
+    gate = gateOf(service);
+    NSLog(@"[WAMsgFixMenu] gate-recover-final why=%@ state=%lld ready=%d gate=%d stuck=%d",
+          why, state, ready, gate, stuck ? 1 : 0);
+    NSLog(@"[WAMsgFixMenu] gate-recover-%s why=%@", stuck ? "failed" : "done", why);
+    gateRecoverInFlight = NO;
 }
 // (a) 1.0.12: forced and automatic recovery never disconnect, reconnect or
 // otherwise manipulate the XMPP connection. They run only the safe sequence
@@ -243,7 +441,6 @@ static void bumpChatQueuesLater(id service) {
               (unsigned long)queues, (unsigned long)bumped);
     });
 }
-static int forcing; // main queue only: we are inside our own loader calls
 // Existing loaders + bump + per-chat (+ optional dequeue kick), main queue only.
 // This is the ONLY recovery action in 1.0.12; it touches no connection.
 static void forceFinish(id service, BOOL send) {
@@ -263,9 +460,9 @@ static void forceFinish(id service, BOOL send) {
     } else {
         NSLog(@"[WAMsgFixMenu] force-receive q=%lu gate=%d", (unsigned long)queues, gateOf(service));
     }
-    // 1.0.13: one-shot re-check 7 s later; if still stuck, trigger the restart.
+    // 1.0.14: one-shot re-check 7 s later; if still stuck, run the gate ladder.
     BOOL still = NO;
-    @try { still = hasStuckQueue(service); } @catch (NSException *e) {}
+    @try { still = gateStuck(service); } @catch (NSException *e) {}
     if (still) recheckStuckLater(service, send ? @"force-send" : @"force-receive", 7.0);
 }
 // Enqueue-triggered recovery: one pending check at a time, >= 10 s between
@@ -274,41 +471,315 @@ static void forceFinish(id service, BOOL send) {
 // once (no disconnect, no reconnect, no retry chain). One-shot timers only.
 static void forceSendCore(id service);
 static void forceReceiveCore(id service);
-static BOOL enqueueCheckPending;
+static BOOL enqueueCheckPending4, enqueueCheckPending15, pendingForegroundCheck;
 static CFAbsoluteTime lastEnqueueCheck;
-static void enqueueCheck(id service) {
-    enqueueCheckPending = NO;
-    if (!service) return;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (lastEnqueueCheck > 0 && now - lastEnqueueCheck < 10.0) return;
-    lastEnqueueCheck = now;
-    if (!active()) return;
-    BOOL stuck = NO;
-    @try { stuck = hasStuckQueue(service); } @catch (NSException *e) {}
-    int gate = gateOf(service);
-    if (!stuck) {
-        NSLog(@"[WAMsgFixMenu] enqueue-check stuck=0 gate=%d", gate);
+static void runStuckCheck(id service, NSString *why, BOOL bypassGate) {
+    if (!why) why = @"unknown";
+    if (!NSThread.isMainThread) {
+        __weak id weakService = service;
+        NSString *copy = [why copy];
+        dispatch_async(dispatch_get_main_queue(), ^{ runStuckCheck(weakService, copy, bypassGate); });
         return;
     }
-    NSLog(@"[WAMsgFixMenu] enqueue-check stuck=1 safe-recover gate=%d", gate);
+    if (!service) { NSLog(@"[WAMsgFixMenu] check-skip noservice why=%@", why); return; }
+    int gate = gateOf(service);
+    if (!active()) {
+        pendingForegroundCheck = YES;
+        NSLog(@"[WAMsgFixMenu] check-skip notactive why=%@ gate=%d", why, gate);
+        return;
+    }
+    BOOL stuck = NO;
+    @try { stuck = gateStuck(service); } @catch (NSException *e) {}
+    if (!stuck) {
+        NSLog(@"[WAMsgFixMenu] check stuck=0 why=%@ gate=%d", why, gate);
+        return;
+    }
+    NSLog(@"[WAMsgFixMenu] check stuck=1 why=%@ gate=%d safe-recover", why, gate);
     @try { forceSendCore(service); } @catch (NSException *e) {}
     @try { forceReceiveCore(service); } @catch (NSException *e) {}
     BOOL still = NO;
-    @try { still = hasStuckQueue(service); } @catch (NSException *e) {}
+    @try { still = gateStuck(service); } @catch (NSException *e) {}
     if (still) {
-        NSLog(@"[WAMsgFixMenu] enqueue-check still-stuck gate=%d", gateOf(service));
-        recheckStuckLater(service, @"enqueue", 7.0);
+        NSLog(@"[WAMsgFixMenu] check still-stuck why=%@ gate=%d", why, gateOf(service));
+        recheckStuckLaterMode(service, why, 7.0, bypassGate);
     }
 }
-static void scheduleEnqueueCheck(id service) {
-    if (!service || enqueueCheckPending) return;
+static void enqueueCheck(id service) {
+    if (!service) { NSLog(@"[WAMsgFixMenu] enqueue-check-skip noservice"); return; }
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (lastEnqueueCheck > 0 && now - lastEnqueueCheck < 10.0) return;
-    enqueueCheckPending = YES;
+    double elapsed = lastEnqueueCheck > 0 ? now - lastEnqueueCheck : 9999.0;
+    if (lastEnqueueCheck > 0 && elapsed < 10.0) {
+        NSLog(@"[WAMsgFixMenu] enqueue-check-skip throttled elapsed=%.2f gate=%d", elapsed, gateOf(service));
+        return;
+    }
+    lastEnqueueCheck = now;
+    int gate = gateOf(service);
+    if (!active()) {
+        pendingForegroundCheck = YES;
+        NSLog(@"[WAMsgFixMenu] enqueue-check-skip notactive gate=%d", gate);
+        return;
+    }
+    BOOL stuck = NO;
+    @try { stuck = gateStuck(service); } @catch (NSException *e) {}
+    if (!stuck) {
+        NSLog(@"[WAMsgFixMenu] enqueue-check stuck=0 gate=%d", gateOf(service));
+        return;
+    }
+    NSLog(@"[WAMsgFixMenu] enqueue-check stuck=1 safe-recover gate=%d", gateOf(service));
+    runStuckCheck(service, @"enqueue-check", NO);
+}
+static NSUInteger pendingSendCount(id service) {
+    if (!service) return 0;
+    @try {
+        Ivar iv = class_getInstanceVariable(object_getClass(service), "_pendingMessagesToSend");
+        if (!iv || ivar_getTypeEncoding(iv)[0] != '@') return 0;
+        id arr = object_getIvar(service, iv);
+        if (arr && [arr respondsToSelector:@selector(count)]) return [(NSArray *)arr count];
+    } @catch (NSException *e) {}
+    return 0;
+}
+static BOOL fastCheckPending;
+static CFAbsoluteTime lastFastCheck;
+static void scheduleFastCheck(id service) {
+    if (!service || fastCheckPending) return;
+    fastCheckPending = YES;
     __weak id weakService = service;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        enqueueCheck(weakService);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        fastCheckPending = NO;
+        id owner = weakService;
+        if (!owner) return;
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (lastFastCheck > 0 && now - lastFastCheck < 1.0) { NSLog(@"[WAMsgFixMenu] fast-check-throttled gate=%d", gateOf(owner)); return; }
+        lastFastCheck = now;
+        int gate = gateOf(owner);
+        long long state = xmppState(connectionOf(owner));
+        int ready = readyByte(owner);
+        if (gate == 1) { NSLog(@"[WAMsgFixMenu] fast-ok gate=1 state=%lld ready=%d", state, ready); return; }
+        if (!active()) { NSLog(@"[WAMsgFixMenu] fast-skip-notactive gate=0 state=%lld ready=%d", state, ready); return; }
+        BOOL anySend = NO;
+        @try { anySend = gateStuck(owner) || pendingSendCount(owner) > 0; } @catch (NSException *e) {}
+        NSLog(@"[WAMsgFixMenu] fast-check gate=0 state=%lld ready=%d anySend=%d pendingMsgs=%lu", state, ready, anySend ? 1 : 0, (unsigned long)pendingSendCount(owner));
+        if (anySend) gateRecover(owner, @"fast", YES);
+        else NSLog(@"[WAMsgFixMenu] fast-notready gate=0 state=%lld ready=%d", state, ready);
     });
+}
+// ---- 1.0.18: stalled offline-resume (receive) nudge ----
+// After the preview delegate fires, two one-shot main-queue checks (+3 s, +5 s)
+// compare offline-resume progress counters (processed, not received: received
+// counts every stanza and can exceed the preview). If the processed count did
+// not move and processed<preview with no completion stanza, send one offline
+// batch request (count 200) on the connection xmppQueue via the outgoing stanza
+// factory. 30 s cooldown between nudges. Never disconnects/restarts, never
+// reads content/JIDs, never touches the database.
+static BOOL recvClassNameHas(id obj, const char *needle) {
+    if (!obj) return NO;
+    const char *name = class_getName(object_getClass(obj));
+    return name && strstr(name, needle) != NULL;
+}
+static id mgrOfConn(id conn) {
+    IMP f = impFor(conn, "xmppOfflineResumeManager", "@16@0:8");
+    if (!f) return nil;
+    id mgr = nil;
+    @try { mgr = ((id(*)(id,SEL))f)(conn, sel_registerName("xmppOfflineResumeManager")); } @catch (NSException *e) {}
+    return recvClassNameHas(mgr, "OfflineResumeManager") ? mgr : nil;
+}
+static id progressOfMgr(id mgr) {
+    IMP f = impFor(mgr, "progress", "@16@0:8");
+    if (!f) return nil;
+    id prog = nil;
+    @try { prog = ((id(*)(id,SEL))f)(mgr, sel_registerName("progress")); } @catch (NSException *e) {}
+    return recvClassNameHas(prog, "OfflineResumeProgress") ? prog : nil;
+}
+static long long ivarInt(id obj, const char *name, BOOL *ok) {
+    *ok = NO;
+    if (!obj) return 0;
+    Ivar iv = findIvar(object_getClass(obj), name);
+    const char *type = iv ? ivar_getTypeEncoding(iv) : NULL;
+    if (!iv) return 0;
+    char *base = (char *)(__bridge void *)obj + ivar_getOffset(iv);
+    @try {
+        // WAOfflineResumeProgress is a Swift class: its ivar type encodings are
+        // empty strings but each count is an 8-byte Int (offset 8/16/24/32).
+        if (!type || type[0] == '\0' || type[0] == 'q' || type[0] == 'Q') {
+            *ok = YES; return (long long)*(long long *)base;
+        }
+        if (type[0] == 'l' || type[0] == 'L') { *ok = YES; return (long long)*(long *)base; }
+        if (type[0] == 'i' || type[0] == 'I') { *ok = YES; return (long long)*(int *)base; }
+    } @catch (NSException *e) {}
+    return 0;
+}
+static BOOL progressCounts(id conn, long long *prev, long long *recv, long long *proc, long long *compl) {
+    id mgr = mgrOfConn(conn);
+    if (!mgr) { NSLog(@"[WAMsgFixMenu] recv-pc nomgr"); return NO; }
+    id prog = progressOfMgr(mgr);
+    if (!prog) { NSLog(@"[WAMsgFixMenu] recv-pc noprog mgr=%s", class_getName(object_getClass(mgr))); return NO; }
+    BOOL ok1 = NO, ok2 = NO, ok3 = NO, ok4 = NO;
+    long long a = ivarInt(prog, "offlinePreviewStanzaCount", &ok1);
+    long long b = ivarInt(prog, "receivedStanzaCount", &ok2);
+    long long c = ivarInt(prog, "processedStanzaCount", &ok3);
+    long long d = ivarInt(prog, "offlineCompletionStanzaCount", &ok4);
+    if (!(ok1 && ok2 && ok3 && ok4)) {
+        NSLog(@"[WAMsgFixMenu] recv-pc ivar-miss ok=%d%d%d%d prog=%s", ok1, ok2, ok3, ok4, class_getName(object_getClass(prog)));
+        return NO;
+    }
+    if (prev) *prev = a;
+    if (recv) *recv = b;
+    if (proc) *proc = c;
+    if (compl) *compl = d;
+    return YES;
+}
+static CFAbsoluteTime lastRecvNudge;
+static BOOL sendOfflineBatch200(id conn, NSString *why) {
+    if (!conn) return NO;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (lastRecvNudge > 0 && now - lastRecvNudge < 30.0) {
+        NSLog(@"[WAMsgFixMenu] recv-nudge-skip cooldown why=%@", why);
+        return NO;
+    }
+    Class factory = objc_getClass("WAXOfflineOutgoingStanzaFactory");
+    IMP make = impFor((id)factory, "batchRequestWithOffline_batchCount:error:", "@32@0:8q16o^@24");
+    if (!make) { NSLog(@"[WAMsgFixMenu] recv-nudge-skip nofactory why=%@", why); return NO; }
+    id err = nil;
+    id req = nil;
+    @try { req = ((id(*)(id,SEL,long long,id*))make)((id)factory, sel_registerName("batchRequestWithOffline_batchCount:error:"), 200, &err); } @catch (NSException *e) {}
+    if (!req) { NSLog(@"[WAMsgFixMenu] recv-nudge-skip noreq why=%@ err=%@", why, err); return NO; }
+    IMP stanzaImp = impFor(req, "xmppStanza", "@16@0:8");
+    IMP sendImp = impFor(conn, "sendStreamElement:", "B24@0:8@16");
+    if (!stanzaImp || !sendImp) {
+        NSLog(@"[WAMsgFixMenu] recv-nudge-skip noimp why=%@ stanza=%d send=%d", why, stanzaImp != NULL, sendImp != NULL);
+        return NO;
+    }
+    id stanza = nil;
+    @try { stanza = ((id(*)(id,SEL))stanzaImp)(req, sel_registerName("xmppStanza")); } @catch (NSException *e) {}
+    if (!stanza) { NSLog(@"[WAMsgFixMenu] recv-nudge-skip nostanza why=%@", why); return NO; }
+    lastRecvNudge = now;
+    IMP queueImp = impFor(conn, "xmppQueue", "@16@0:8");
+    id queueId = nil;
+    @try { if (queueImp) queueId = ((id(*)(id,SEL))queueImp)(conn, sel_registerName("xmppQueue")); } @catch (NSException *e) {}
+    id strongConn = conn, strongStanza = stanza;
+    SEL sendSel = sel_registerName("sendStreamElement:");
+    dispatch_block_t sendBlock = ^{
+        @try { ((BOOL(*)(id,SEL,id))sendImp)(strongConn, sendSel, strongStanza); } @catch (NSException *e) {}
+    };
+    // Values come from IMPs already captured above; the block reuses sendImp.
+    if (queueId) {
+        void *queuePtr = (__bridge void *)queueId;
+        dispatch_queue_t queue = (__bridge dispatch_queue_t)queuePtr;
+        dispatch_async(queue, sendBlock);
+        NSLog(@"[WAMsgFixMenu] recv-nudge sent200 why=%@ queue=1", why);
+    } else {
+        dispatch_async(dispatch_get_main_queue(), sendBlock);
+        NSLog(@"[WAMsgFixMenu] recv-nudge sent200 why=%@ queue=0", why);
+    }
+    return YES;
+}
+// 1.0.18: when a queued send trips the gate while an offline resume is still
+// incomplete, ask the server for the rest of the offline batch first, then
+// open the gate. Without the batch request the forced state transition strands
+// the pending incoming stanzas on the server.
+static void recoverOfflineOnSend(id conn, NSString *why) {
+    if (!conn) return;
+    long long prev = 0, recv = 0, proc = 0, compl = 0;
+    BOOL have = progressCounts(conn, &prev, &recv, &proc, &compl);
+    if (have && prev > 0 && proc < prev && compl == 0) {
+        NSLog(@"[WAMsgFixMenu] send-offline-fetch why=%@ prev=%lld recv=%lld proc=%lld compl=%lld",
+              why, prev, recv, proc, compl);
+        sendOfflineBatch200(conn, why);
+    }
+    if (setXmppState(conn, 4)) NSLog(@"[WAMsgFixMenu] gate-action setstate4 why=%@", why);
+    else NSLog(@"[WAMsgFixMenu] gate-action setstate4-failed why=%@", why);
+}
+static void recvNudgeFire(id conn, NSString *why) {
+    long long prev = 0, recv = 0, proc = 0, compl = 0;
+    BOOL have = progressCounts(conn, &prev, &recv, &proc, &compl);
+    long long state = xmppState(conn);
+    NSLog(@"[WAMsgFixMenu] recv-nudge-fire why=%@ state=%lld have=%d prev=%lld recv=%lld proc=%lld compl=%lld",
+          why, state, have ? 1 : 0, prev, recv, proc, compl);
+    if (!have) { NSLog(@"[WAMsgFixMenu] recv-nudge-skip noprogress why=%@", why); return; }
+    if (prev <= 0 || proc >= prev || compl != 0) {
+        NSLog(@"[WAMsgFixMenu] recv-nudge-skip complete why=%@ proc=%lld prev=%lld compl=%lld",
+              why, proc, prev, compl);
+        return;
+    }
+    // Do not require state==3 here: the send fast path may already have set
+    // state 4 locally while the server still holds the rest of the offline
+    // batch. Progress counters are the truth for receive.
+    sendOfflineBatch200(conn, why);
+}
+static void armRecvNudge(id conn) {
+    if (!conn) return;
+    __weak id weakConn = conn;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        id owner = weakConn;
+        if (!owner) return;
+        long long prev = 0, recv = 0, proc = 0, compl = 0;
+        BOOL have = progressCounts(owner, &prev, &recv, &proc, &compl);
+        long long state = xmppState(owner);
+        NSLog(@"[WAMsgFixMenu] recv-check1 state=%lld have=%d prev=%lld recv=%lld proc=%lld compl=%lld",
+              state, have ? 1 : 0, prev, recv, proc, compl);
+        __weak id weakOwner = owner;
+        long long snapProc = proc;
+        BOOL snapHave = have;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            id o2 = weakOwner;
+            if (!o2) return;
+            long long p2 = 0, r2 = 0, pr2 = 0, c2 = 0;
+            BOOL have2 = progressCounts(o2, &p2, &r2, &pr2, &c2);
+            long long st2 = xmppState(o2);
+            NSLog(@"[WAMsgFixMenu] recv-check2 state=%lld have=%d prev=%lld recv=%lld proc=%lld compl=%lld",
+                  st2, have2 ? 1 : 0, p2, r2, pr2, c2);
+            if (have2 && p2 > 0 && pr2 < p2 && c2 == 0 && snapHave && pr2 == snapProc)
+                recvNudgeFire(o2, @"stall");
+        });
+    });
+}
+static void (*previewOrig)(id,SEL,id,id);
+static void onPreviewMetrics(id obj, SEL cmd, id stream, id metrics) {
+    previewOrig(obj, cmd, stream, metrics);
+    @try { armRecvNudge(obj); } @catch (NSException *e) {}
+}
+static BOOL recvHookInstalled;
+static void installRecvNudge(void) {
+    if (recvHookInstalled) return;
+    Class cls = objc_getClass("XMPPConnectionMain");
+    if (!cls) cls = objc_getClass("XMPPConnection");
+    if (!cls) return;
+    SEL sel = sel_registerName("xmppStream:didReceiveOfflinePreviewMetrics:");
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m || !matches(m, "v32@0:8@16@24")) {
+        NSLog(@"[WAMsgFixMenu] recvhook-skip %s", class_getName(cls));
+        return;
+    }
+    IMP current = method_getImplementation(m);
+    if (!current || current == (IMP)onPreviewMetrics) return;
+    previewOrig = (__typeof__(previewOrig))current;
+    class_replaceMethod(cls, sel, (IMP)onPreviewMetrics, "v32@0:8@16@24");
+    recvHookInstalled = YES;
+    NSLog(@"[WAMsgFixMenu] recvhook-installed %s", class_getName(cls));
+}
+static void scheduleEnqueueCheck(id service) {
+    if (!service) { NSLog(@"[WAMsgFixMenu] enqueue-check-skip noschedule noservice"); return; }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    double elapsed = lastEnqueueCheck > 0 ? now - lastEnqueueCheck : 9999.0;
+    if (lastEnqueueCheck > 0 && elapsed < 10.0) {
+        NSLog(@"[WAMsgFixMenu] enqueue-check-skip schedule-throttled elapsed=%.2f gate=%d", elapsed, gateOf(service));
+        return;
+    }
+    __weak id weakService = service;
+    if (!enqueueCheckPending4) {
+        enqueueCheckPending4 = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            enqueueCheckPending4 = NO;
+            enqueueCheck(weakService);
+        });
+    }
+    if (!enqueueCheckPending15) {
+        enqueueCheckPending15 = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            enqueueCheckPending15 = NO;
+            enqueueCheck(weakService);
+        });
+    }
 }
 static void forceSendCore(id service) {
     if (!NSThread.isMainThread) {
@@ -362,9 +833,9 @@ static BOOL hasStuckQueue(id service) {
     } @catch (NSException *e) {}
     return NO;
 }
-// One-shot main-queue re-check after safe recovery. No polling: if the queue is
-// still stuck at the check, write the restart trigger and stop.
-static void recheckStuckLater(id service, NSString *why, double delay) {
+// One-shot main-queue re-check after safe recovery. No polling: if still
+// stuck (gateStuck), start the in-process gate recovery ladder.
+static void recheckStuckLaterMode(id service, NSString *why, double delay, BOOL bypass) {
     if (!service) return;
     __weak id weakService = service;
     NSString *reason = [why copy];
@@ -373,12 +844,18 @@ static void recheckStuckLater(id service, NSString *why, double delay) {
         id owner = weakService;
         if (!owner || !active()) return;
         BOOL still = NO;
-        @try { still = hasStuckQueue(owner); } @catch (NSException *e) {}
+        @try { still = gateStuck(owner); } @catch (NSException *e) {}
         int gate = gateOf(owner);
         if (!still) { NSLog(@"[WAMsgFixMenu] recheck clear why=%@ gate=%d", reason, gate); return; }
-        NSLog(@"[WAMsgFixMenu] still-stuck-gate gate=%d restarting", gate);
-        requestRestart(reason);
+        id conn = connectionOf(owner);
+        long long state = conn ? xmppState(conn) : -1;
+        NSLog(@"[WAMsgFixMenu] still-stuck-gate gate=%d state=%lld gate-recovering why=%@",
+              gate, state, reason);
+        gateRecover(owner, reason, bypass);
     });
+}
+static void recheckStuckLater(id service, NSString *why, double delay) {
+    recheckStuckLaterMode(service, why, delay, NO);
 }
 static CFAbsoluteTime lastAutoRecover;
 static void autoRecover(NSString *why) {
@@ -387,34 +864,49 @@ static void autoRecover(NSString *why) {
         dispatch_async(dispatch_get_main_queue(), ^{ autoRecover(copy); });
         return;
     }
-    if (!active()) return;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (lastAutoRecover > 0 && now - lastAutoRecover < 60.0) return;
     id service = currentService;
-    if (!service) return;
+    int gate = service ? gateOf(service) : -1;
+    if (!active()) {
+        NSLog(@"[WAMsgFixMenu] auto %@ skip notactive gate=%d", why, gate);
+        return;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (lastAutoRecover > 0 && now - lastAutoRecover < 60.0) {
+        NSLog(@"[WAMsgFixMenu] auto %@ skip throttled elapsed=%.1f gate=%d", why, now - lastAutoRecover, gate);
+        return;
+    }
+    if (!service) { NSLog(@"[WAMsgFixMenu] auto %@ skip noservice gate=-1", why); return; }
     lastAutoRecover = now;
     BOOL stuck = NO;
-    @try { stuck = hasStuckQueue(service); } @catch (NSException *e) {}
-    int gate = gateOf(service);
+    @try { stuck = gateStuck(service); } @catch (NSException *e) {}
     if (stuck) {
-        NSLog(@"[WAMsgFixMenu] auto %@ stuck=1 safe-recover gate=%d", why, gate);
+        NSLog(@"[WAMsgFixMenu] auto %@ stuck=1 safe-recover gate=%d", why, gateOf(service));
         @try { forceSendCore(service); } @catch (NSException *e) {}
         @try { forceReceiveCore(service); } @catch (NSException *e) {}
         BOOL still = NO;
-        @try { still = hasStuckQueue(service); } @catch (NSException *e) {}
+        @try { still = gateStuck(service); } @catch (NSException *e) {}
         if (still) {
             NSLog(@"[WAMsgFixMenu] auto %@ still-stuck gate=%d", why, gateOf(service));
-            // launch runs 3 s after install, so 7 s here = ~10 s settle before trigger.
             recheckStuckLater(service, why, 7.0);
         }
         return;
     }
-    NSLog(@"[WAMsgFixMenu] auto %@ stuck=0 gate=%d", why, gate);
+    NSLog(@"[WAMsgFixMenu] auto %@ stuck=0 gate=%d", why, gateOf(service));
 }
 static void installAutoRecover(void) {
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
         object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
-            autoRecover(@"active");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (pendingForegroundCheck) {
+                    pendingForegroundCheck = NO;
+                    id service = currentService;
+                    NSLog(@"[WAMsgFixMenu] catchup-start gate=%d", service ? gateOf(service) : -1);
+                    runStuckCheck(service, @"catchup", YES);
+                } else {
+                    autoRecover(@"active");
+                }
+            });
         }];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ autoRecover(@"launch"); });
@@ -427,8 +919,9 @@ static void installAutoRecover(void) {
 - (void)handleGesture:(id)gesture;
 - (void)forceSendMessages;
 - (void)forceReceiveMessages;
-- (void)restartWhatsApp;
-+ (void)testRestartTrigger;
++ (void)testGateRecover;
++ (void)testRecvNudge;
++ (void)testSendWhileOffline;
 - (BOOL)gestureRecognizer:(id)gesture shouldRecognizeSimultaneouslyWithGestureRecognizer:(id)other;
 @end
 @implementation WAMenuTarget
@@ -453,6 +946,15 @@ static void installAutoRecover(void) {
     id service = currentService;
     if (!service) { NSLog(@"[WAMsgFixMenu] force-send noservice"); return; }
     @try { forceSendCore(service); } @catch (NSException *e) {}
+    __weak id weakService = service;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{
+        id owner = weakService;
+        if (!owner) return;
+        BOOL stuck = NO;
+        @try { stuck = gateStuck(owner); } @catch (NSException *e) {}
+        if (stuck) gateRecover(owner, @"menu-send", YES);
+    });
 }
 - (void)forceReceiveMessages {
     if (!NSThread.isMainThread) {
@@ -462,23 +964,45 @@ static void installAutoRecover(void) {
     id service = currentService;
     if (!service) { NSLog(@"[WAMsgFixMenu] force-receive noservice"); return; }
     @try { forceReceiveCore(service); } @catch (NSException *e) {}
+    __weak id weakService = service;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{
+        id owner = weakService;
+        if (!owner) return;
+        BOOL stuck = NO;
+        @try { stuck = gateStuck(owner); } @catch (NSException *e) {}
+        if (stuck) gateRecover(owner, @"menu-receive", YES);
+    });
 }
-// Explicit tap only (bypasses cooldown): write the restart trigger for the root
-// LaunchDaemon; if the trigger file cannot be written, fall back to exit(0)
-// after 1.5 s. Does not touch the database or the queue.
-- (void)restartWhatsApp {
+// Frida test hook: bypasses the auto cooldown; on an empty queue it logs
+// gate-recover-skip notstuck and changes nothing. Never exits or disconnects.
++ (void)testGateRecover {
+    gateRecover(currentService, @"test", YES);
+}
+// Frida test hook: fires the same stall nudge as the automatic checks when the
+// connection is FetchOffline with an incomplete preview. Never exits/disconnects.
++ (void)testRecvNudge {
     if (!NSThread.isMainThread) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self restartWhatsApp]; });
+        dispatch_async(dispatch_get_main_queue(), ^{ [self testRecvNudge]; });
         return;
     }
-    NSLog(@"[WAMsgFixMenu] menu-restart trigger");
-    if (requestRestart(@"menu")) return;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ exit(0); });
+    id conn = currentService ? connectionOf(currentService) : nil;
+    if (!conn) { NSLog(@"[WAMsgFixMenu] recv-nudge-test noconn"); return; }
+    recvNudgeFire(conn, @"test");
 }
-// Frida test hook: same path as an automatic trigger, bypassing cooldown caps.
-+ (void)testRestartTrigger {
-    requestRestart(@"test");
+// Frida test hook: same batch request + state-4 gate path as a queued send
+// hitting the send gate during an incomplete FetchOffline episode.
++ (void)testSendWhileOffline {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self testSendWhileOffline]; });
+        return;
+    }
+    id conn = currentService ? connectionOf(currentService) : nil;
+    if (!conn) { NSLog(@"[WAMsgFixMenu] send-offline-test noconn"); return; }
+    long long st = xmppState(conn);
+    NSLog(@"[WAMsgFixMenu] send-offline-test state=%lld", st);
+    if (st != 3) return;
+    recoverOfflineOnSend(conn, @"testsend");
 }
 - (void)presentMenu {
     @try {
@@ -498,8 +1022,6 @@ static void installAutoRecover(void) {
             handler:^(UIAlertAction *action) { [weakSelf forceSendMessages]; }]];
         [alert addAction:[UIAlertAction actionWithTitle:@"Force Receive Messages" style:UIAlertActionStyleDefault
             handler:^(UIAlertAction *action) { [weakSelf forceReceiveMessages]; }]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"Restart WhatsApp" style:UIAlertActionStyleDefault
-            handler:^(UIAlertAction *action) { [weakSelf restartWhatsApp]; }]];
         [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
         [controller presentViewController:alert animated:YES completion:nil];
     } @catch (NSException *e) {}
@@ -725,8 +1247,8 @@ static void onEnqueue(id obj, SEL cmd, id task) {
     enqueue(obj, cmd, task);
     // Upstream record() unchanged; our one-shot check runs 4 s later (main queue).
     __weak id weakOwner = obj;
-    if (NSThread.isMainThread) scheduleEnqueueCheck(weakOwner);
-    else dispatch_async(dispatch_get_main_queue(), ^{ scheduleEnqueueCheck(weakOwner); });
+    if (NSThread.isMainThread) { scheduleEnqueueCheck(weakOwner); scheduleFastCheck(weakOwner); }
+    else dispatch_async(dispatch_get_main_queue(), ^{ scheduleEnqueueCheck(weakOwner); scheduleFastCheck(weakOwner); });
 }
 static void onComplete(id obj, SEL cmd, id task, BOOL ok) {
     currentService = obj;
@@ -737,6 +1259,68 @@ static void onFail(id obj, SEL cmd, id task, long reason, id detail) {
     currentService = obj;
     record(obj, task, NO);
     fail(obj, cmd, task, reason, detail);
+}
+
+// 1.0.17: 1.0.16 was installed and manually verified (testGateRecover: state 3
+// -> 4, ready 1, message acked in 0.3 s), but a real user send did not pass
+// through enqueueSendTask: on WhatsApp 25.1.80, so the 250 ms fast check never
+// ran. These optional observers sit on the actual send/queue entry points. They
+// only call the original and schedule the same one-shot fast check; they never
+// change arguments, call insert/enqueue themselves, or touch tasks or queues.
+static void (*sendMessageOrig)(id,SEL,id);
+static void (*sendMessageUploadOrig)(id,SEL,id);
+static void (*sendMessageGroupOrig)(id,SEL,id);
+static void (*sendMessageGroupMediaOrig)(id,SEL,id,BOOL);
+static void (*insertQueueOrig)(id,SEL,id);
+static void (*enqueueUploadOrig)(id,SEL,id,id);
+static void (*queueAddTasksOrig)(id,SEL,id);
+static void (*queueAddUploadsOrig)(id,SEL,id);
+static void sendPathHit(id service, const char *tag, int *seen) {
+    if (seen && !*seen) { *seen = 1; NSLog(@"[WAMsgFixMenu] sendpath %s", tag); }
+    if (!service) return;
+    __weak id weakOwner = service;
+    if (NSThread.isMainThread) { scheduleFastCheck(weakOwner); }
+    else dispatch_async(dispatch_get_main_queue(), ^{ scheduleFastCheck(weakOwner); });
+}
+static void onSendMessage(id obj, SEL cmd, id message) {
+    currentService = obj;
+    sendMessageOrig(obj, cmd, message);
+    static int seen; sendPathHit(obj, "sendMessage", &seen);
+}
+static void onSendMessageUpload(id obj, SEL cmd, id message) {
+    currentService = obj;
+    sendMessageUploadOrig(obj, cmd, message);
+    static int seen; sendPathHit(obj, "sendMessageWithInProgressUpload", &seen);
+}
+static void onSendMessageGroup(id obj, SEL cmd, id message) {
+    currentService = obj;
+    sendMessageGroupOrig(obj, cmd, message);
+    static int seen; sendPathHit(obj, "sendMessageGroup", &seen);
+}
+static void onSendMessageGroupMedia(id obj, SEL cmd, id message, BOOL started) {
+    currentService = obj;
+    sendMessageGroupMediaOrig(obj, cmd, message, started);
+    static int seen; sendPathHit(obj, "sendMessageGroupMedia", &seen);
+}
+static void onInsertQueue(id obj, SEL cmd, id task) {
+    currentService = obj;
+    insertQueueOrig(obj, cmd, task);
+    static int seen; sendPathHit(obj, "insertAndStartQueueForTask", &seen);
+}
+static void onEnqueueUpload(id obj, SEL cmd, id task, id item) {
+    currentService = obj;
+    enqueueUploadOrig(obj, cmd, task, item);
+    static int seen; sendPathHit(obj, "enqueueSendTaskUploadItem", &seen);
+}
+static void onQueueAddTasks(id obj, SEL cmd, id tasks) {
+    queueAddTasksOrig(obj, cmd, tasks);
+    id service = currentService;
+    static int seen; sendPathHit(service, "addTasksForSending", &seen);
+}
+static void onQueueAddUploads(id obj, SEL cmd, id tasks) {
+    queueAddUploadsOrig(obj, cmd, tasks);
+    id service = currentService;
+    static int seen; sendPathHit(service, "addTasksForUploading", &seen);
 }
 
 // WhatsApp 25.1.80 drops its connection whenever a sent message goes 20 seconds
@@ -864,6 +1448,38 @@ static BOOL installMonitor(void) {
     complete = (__typeof__(complete))prior[1];
     fail = (__typeof__(fail))prior[2];
     for (int i=2; i>=0; i--) class_replaceMethod(cls, selectors[i], hooks[i], types[i]);
+    // 1.0.17 optional send/queue observers (only installed when signature matches).
+    // The send path on 25.1.80 does not call enqueueSendTask:, so observe the
+    // public send and queue-insertion methods to arm the fast check.
+#define WMF_OBSERVER(targetCls, selName, sig, hookFn, priorVar, label) do { \
+        Class _c = (targetCls); \
+        SEL _s = sel_registerName(selName); \
+        Method _m = _c ? class_getInstanceMethod(_c, _s) : NULL; \
+        if (!_m) NSLog(@"[WAMsgFixMenu] sendhook-missing %s", label); \
+        else if (!matches(_m, sig)) NSLog(@"[WAMsgFixMenu] sendhook-types %s", label); \
+        else { \
+            IMP _cur = method_getImplementation(_m); \
+            if (_cur && _cur != (IMP)(hookFn)) { \
+                priorVar = (__typeof__(priorVar))_cur; \
+                class_replaceMethod(_c, _s, (IMP)(hookFn), sig); \
+                NSLog(@"[WAMsgFixMenu] sendhook-installed %s", label); \
+            } \
+        } \
+    } while (0)
+    WMF_OBSERVER(cls, "sendMessage:", "v24@0:8@16", onSendMessage, sendMessageOrig, "sendMessage");
+    WMF_OBSERVER(cls, "sendMessageWithInProgressUpload:", "v24@0:8@16", onSendMessageUpload, sendMessageUploadOrig, "sendMessageWithInProgressUpload");
+    WMF_OBSERVER(cls, "sendMessageGroup:", "v24@0:8@16", onSendMessageGroup, sendMessageGroupOrig, "sendMessageGroup");
+    WMF_OBSERVER(cls, "sendMessageGroup:mediaItemUploadStarted:", "v28@0:8@16B24", onSendMessageGroupMedia, sendMessageGroupMediaOrig, "sendMessageGroupMedia");
+    WMF_OBSERVER(cls, "insertAndStartQueueForTask:", "v24@0:8@16", onInsertQueue, insertQueueOrig, "insertAndStartQueueForTask");
+    WMF_OBSERVER(cls, "enqueueSendTask:uploadItem:", "v32@0:8@16@24", onEnqueueUpload, enqueueUploadOrig, "enqueueSendTaskUploadItem");
+    Class queueCls = objc_getClass("WAMessageSendQueue");
+    if (queueCls) {
+        WMF_OBSERVER(queueCls, "addTasksForSending:", "v24@0:8@16", onQueueAddTasks, queueAddTasksOrig, "addTasksForSending");
+        WMF_OBSERVER(queueCls, "addTasksForUploading:", "v24@0:8@16", onQueueAddUploads, queueAddUploadsOrig, "addTasksForUploading");
+    } else {
+        NSLog(@"[WAMsgFixMenu] sendhook-missing WAMessageSendQueue");
+    }
+#undef WMF_OBSERVER
     // Optional: asyncLoadPendingMessages (v16@0:8) wakes the receive path.
     SEL loadSel = sel_registerName("asyncLoadPendingMessages");
     Method loadMethod = class_getInstanceMethod(cls, loadSel);
@@ -874,6 +1490,7 @@ static BOOL installMonitor(void) {
             class_replaceMethod(cls, loadSel, (IMP)onLoadPending, "v16@0:8");
         }
     }
+    installRecvNudge();
     return YES;
 }
 static BOOL installAckTimeout(void) {
@@ -896,15 +1513,16 @@ static BOOL installAckTimeout(void) {
     class_replaceMethod(cls, start, (IMP)onStartTimeout, "v16@0:8");
     return YES;
 }
-static void install(unsigned attempt, BOOL needToken, BOOL needMonitor, BOOL needAck) {
+static void install(unsigned attempt, BOOL needToken, BOOL needMonitor, BOOL needAck, BOOL needVersion) {
     if (needToken) needToken = !installToken();
     if (needMonitor) needMonitor = !installMonitor();
     if (needAck) needAck = !installAckTimeout();
+    if (needVersion) needVersion = !WMFInstallVersion();
     // One bounded chain, starting immediately and backing off for late loaders.
     static const int delays[] = {100, 200, 400, 800, 1500, 4000, 8000};
-    if ((needToken || needMonitor || needAck) && attempt < sizeof(delays)/sizeof(delays[0])) {
+    if ((needToken || needMonitor || needAck || needVersion) && attempt < sizeof(delays)/sizeof(delays[0])) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delays[attempt]*NSEC_PER_MSEC),
-                       dispatch_get_main_queue(), ^{ install(attempt+1, needToken, needMonitor, needAck); });
+                       dispatch_get_main_queue(), ^{ install(attempt+1, needToken, needMonitor, needAck, needVersion); });
     }
 }
 __attribute__((constructor)) static void start(void) {
@@ -912,16 +1530,25 @@ __attribute__((constructor)) static void start(void) {
         NSString *bundle = NSBundle.mainBundle.bundleIdentifier;
         NSArray *supported = @[
             @"net.whatsapp.WhatsApp",
+            @"net.whatsapp.WhatsAppSMB",
             @"net.whatsapp.WhatsApp.ServiceExtension",
             @"net.whatsapp.WhatsApp.NotificationExtension",
             @"net.whatsapp.WhatsApp.Intents",
             @"net.whatsapp.WhatsApp.ShareExtension",
             @"net.whatsapp.WhatsApp.WidgetExtension",
-            @"net.whatsapp.WhatsApp.BroadcastUploadExtension"
+            @"net.whatsapp.WhatsApp.BroadcastUploadExtension",
+            @"net.whatsapp.WhatsAppSMB.ServiceExtension",
+            @"net.whatsapp.WhatsAppSMB.NotificationExtension",
+            @"net.whatsapp.WhatsAppSMB.Intents",
+            @"net.whatsapp.WhatsAppSMB.ShareExtension",
+            @"net.whatsapp.WhatsAppSMB.WidgetExtension",
+            @"net.whatsapp.WhatsAppSMB.BroadcastUploadExtension"
         ];
         if (!bundle || ![supported containsObject:bundle]) return;
-        BOOL messenger = [bundle isEqualToString:@"net.whatsapp.WhatsApp"];
-        install(0, YES, messenger, messenger);
+        BOOL messenger = [bundle isEqualToString:@"net.whatsapp.WhatsApp"] || [bundle isEqualToString:@"net.whatsapp.WhatsAppSMB"];
+        BOOL extension = [bundle hasSuffix:@".ServiceExtension"];
+        if (extension) WMFPrepareVersion();
+        install(0, YES, messenger, messenger, extension);
         if (messenger) { installMenu(); installAutoRecover(); }
     }
 }

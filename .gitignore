@@ -1,4 +1,6 @@
 *.o
 *.dylib
+!memory/rootful-arm64e.dylib
+!memory/rootless.dylib
 Tweak.o
 .DS_Store
