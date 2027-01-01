@@ -26,7 +26,7 @@ for v in rootful rootless; do
   cat > "$d/DEBIAN/control" <<END
 Package: uk.551.wamsgfix
 Name: WAMsgFix
-Version: 1.0.18
+Version: 1.0.19
 Architecture: $a
 Maintainer: 551.UK
 Section: Tweaks
@@ -34,6 +34,6 @@ Depends: mobilesubstrate, $fw
 Conflicts: uk.551.watextcompat, uk.551.wareporttoken, uk.551.watokenfix
 Description: fixes one tick, grey clock and notifications on older whatsapp
 END
-  dpkg-deb -Zxz --root-owner-group --build "$d" "WAMsgFix_1.0.18_$v.deb" >/dev/null
+  dpkg-deb -Zxz --root-owner-group --build "$d" "WAMsgFix_1.0.19_$v.deb" >/dev/null
   rm -rf "$d"
 done

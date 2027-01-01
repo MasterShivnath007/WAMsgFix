@@ -1,4 +1,16 @@
-// WAMsgFix 1.0.18 - ordinary messages stuck on one tick, WhatsApp Messenger 25.1.80
+// WAMsgFix 1.0.19 - ordinary messages stuck on one tick, WhatsApp Messenger 25.1.80
+// 1.0.19 (receive stability): the 1.0.18 offline-resume nudge worked but each
+// nudge/verify was a single count=200 request, so a backlog needing more than
+// one batch could still finish with a shortfall (processed<preview), and the
+// send fast path forced state 4 while the resume was incomplete. 1.0.19 adds
+// a per-episode batch chain: after every batch request one one-shot verify runs
+// at +1.5 s, logs progress, and requests the remaining MIN(200, preview-processed)
+// up to 4 batches per preview episode. Completion with processed<preview logs
+// recv-shortfall. The send fast path no longer forces state 4 immediately when
+// the resume is incomplete: it requests the remaining batch, then a one-shot
+// +1.5 s fallback sets state 4 only if the connection is still FetchOffline
+// (state 3), otherwise logs send-offline-done. Still no restart/disconnect, no
+// DB edits, counts only, one-shot timers only.
 // 1.0.18 (receive stall): offline-resume episodes with a large backlog stall
 // after exactly 1 stanza (preview 58-89, received 1/58..., timeout ~30 s,
 // state stays FetchOffline, nothing is delivered). WAAdaptivePullModeHandler
@@ -7,12 +19,10 @@
 // delegate (xmppStream:didReceiveOfflinePreviewMetrics:); if the episode shows
 // no progress between +3 s and +5 s checks (processed<preview, no completion)
 // it sends one offline batch request (factory count=200) on the connection xmppQueue,
-// exactly as fetchMoreStanzasFromServerIfNeeded does in adaptive mode. The
-// send fast path does the same batch request before forcing state 4 when an
-// offline resume is incomplete, so a send during the stall cannot strand the
-// pending incoming batch on the server. No restart/disconnect, no DB edits,
-// counts only. +[WAMenuTarget testRecvNudge] and +[WAMenuTarget
-// testSendWhileOffline] fire the same paths for live verification.
+// exactly as fetchMoreStanzasFromServerIfNeeded does in adaptive mode. No
+// restart/disconnect, no DB edits, counts only. +[WAMenuTarget testRecvNudge]
+// and +[WAMenuTarget testSendWhileOffline] fire the same paths for live
+// verification.
 // 1.0.15 (local fork): detection fix. gateStuck also counts gate==0 with
 // hasPendingSendTask; enqueue checks log every skip, run at +4 s and +15 s, and
 // a not-active skip arms a foreground catch-up 2 s after DidBecomeActive.
@@ -232,7 +242,8 @@ static BOOL gateRecoverInFlight;
 static CFAbsoluteTime lastGateRecover;
 static void gateRecoverStep(id service, NSString *why, int step);
 static BOOL progressCounts(id conn, long long *prev, long long *recv, long long *proc, long long *compl);
-static BOOL sendOfflineBatch200(id conn, NSString *why);
+static BOOL sendOfflineBatch(id conn, long long count, NSString *why);
+static void recvVerify(id conn, NSString *why);
 static void recoverOfflineOnSend(id conn, NSString *why);
 static void gateRecover(id service, NSString *why, BOOL bypass) {
     if (!why) why = @"unknown";
@@ -563,14 +574,16 @@ static void scheduleFastCheck(id service) {
         else NSLog(@"[WAMsgFixMenu] fast-notready gate=0 state=%lld ready=%d", state, ready);
     });
 }
-// ---- 1.0.18: stalled offline-resume (receive) nudge ----
+// ---- 1.0.18/1.0.19: stalled offline-resume (receive) nudge ----
 // After the preview delegate fires, two one-shot main-queue checks (+3 s, +5 s)
 // compare offline-resume progress counters (processed, not received: received
 // counts every stanza and can exceed the preview). If the processed count did
-// not move and processed<preview with no completion stanza, send one offline
-// batch request (count 200) on the connection xmppQueue via the outgoing stanza
-// factory. 30 s cooldown between nudges. Never disconnects/restarts, never
-// reads content/JIDs, never touches the database.
+// not move and processed<preview with no completion stanza, request the
+// remaining offline batches (MIN(200, preview-processed)) on the connection
+// xmppQueue via the outgoing stanza factory. 1.0.19: each preview is an
+// episode; every batch send schedules one one-shot +1.5 s verify, capped at 4
+// batches per episode. Never disconnects/restarts, never reads content/JIDs,
+// never touches the database.
 static BOOL recvClassNameHas(id obj, const char *needle) {
     if (!obj) return NO;
     const char *name = class_getName(object_getClass(obj));
@@ -628,12 +641,65 @@ static BOOL progressCounts(id conn, long long *prev, long long *recv, long long 
     if (compl) *compl = d;
     return YES;
 }
-static CFAbsoluteTime lastRecvNudge;
-static BOOL sendOfflineBatch200(id conn, NSString *why) {
+// 1.0.19: per-episode batch chain. recvEpisode increments on every preview
+// (new offline-resume episode). Max 4 batch requests per episode; a verify
+// scheduled by a previous episode sees the mismatch and returns.
+static unsigned long recvEpisode;
+static int recvNudgesThisEpisode;
+static int recvNudgePending;
+static long long recvLastProc;
+static int recvVerifyWaits;
+static int recvShortfallChecked;
+static void scheduleRecvVerify(id conn, NSString *why) {
+    if (recvNudgePending) return;
+    recvNudgePending = YES;
+    unsigned long ep = recvEpisode;
+    __weak id weakConn = conn;
+    NSString *copy = why ? [why copy] : @"unknown";
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        id owner = weakConn;
+        if (!owner) {
+            if (ep == recvEpisode) recvNudgePending = 0;
+            return;
+        }
+        if (ep != recvEpisode) return;
+        recvNudgePending = 0;
+        recvVerify(owner, copy);
+    });
+}
+static void scheduleShortfallRecheck(id conn, NSString *why) {
+    if (!conn) return;
+    if (recvShortfallChecked) return;
+    recvShortfallChecked = 1;
+    unsigned long ep = recvEpisode;
+    __weak id weakConn = conn;
+    NSString *copy = why ? [why copy] : @"unknown";
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        id owner = weakConn;
+        if (!owner) return;
+        if (ep != recvEpisode) return;
+        long long prev = 0, recv = 0, proc = 0, compl = 0;
+        BOOL have = progressCounts(owner, &prev, &recv, &proc, &compl);
+        NSLog(@"[WAMsgFixMenu] recv-shortfall-check proc=%lld prev=%lld compl=%lld", proc, prev, compl);
+        if (!have) return;
+        if (compl == 0 && proc < prev && recvNudgesThisEpisode < 4) {
+            long long remaining = prev - proc;
+            if (remaining > 0) sendOfflineBatch(owner, remaining, copy);
+        }
+    });
+}
+static BOOL sendOfflineBatch(id conn, long long count, NSString *why) {
     if (!conn) return NO;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (lastRecvNudge > 0 && now - lastRecvNudge < 30.0) {
-        NSLog(@"[WAMsgFixMenu] recv-nudge-skip cooldown why=%@", why);
+    if (!why) why = @"unknown";
+    if (count < 1) count = 1;
+    if (count > 200) count = 200;
+    if (recvNudgesThisEpisode >= 4) {
+        long long prev = 0, recv = 0, proc = 0, compl = 0;
+        progressCounts(conn, &prev, &recv, &proc, &compl);
+        NSLog(@"[WAMsgFixMenu] recv-nudge-stop attempts=%d proc=%lld prev=%lld compl=%lld",
+              recvNudgesThisEpisode, proc, prev, compl);
         return NO;
     }
     Class factory = objc_getClass("WAXOfflineOutgoingStanzaFactory");
@@ -641,7 +707,7 @@ static BOOL sendOfflineBatch200(id conn, NSString *why) {
     if (!make) { NSLog(@"[WAMsgFixMenu] recv-nudge-skip nofactory why=%@", why); return NO; }
     id err = nil;
     id req = nil;
-    @try { req = ((id(*)(id,SEL,long long,id*))make)((id)factory, sel_registerName("batchRequestWithOffline_batchCount:error:"), 200, &err); } @catch (NSException *e) {}
+    @try { req = ((id(*)(id,SEL,long long,id*))make)((id)factory, sel_registerName("batchRequestWithOffline_batchCount:error:"), count, &err); } @catch (NSException *e) {}
     if (!req) { NSLog(@"[WAMsgFixMenu] recv-nudge-skip noreq why=%@ err=%@", why, err); return NO; }
     IMP stanzaImp = impFor(req, "xmppStanza", "@16@0:8");
     IMP sendImp = impFor(conn, "sendStreamElement:", "B24@0:8@16");
@@ -652,7 +718,9 @@ static BOOL sendOfflineBatch200(id conn, NSString *why) {
     id stanza = nil;
     @try { stanza = ((id(*)(id,SEL))stanzaImp)(req, sel_registerName("xmppStanza")); } @catch (NSException *e) {}
     if (!stanza) { NSLog(@"[WAMsgFixMenu] recv-nudge-skip nostanza why=%@", why); return NO; }
-    lastRecvNudge = now;
+    long long sprev = 0, srecv = 0, sproc = 0, scompl = 0;
+    if (progressCounts(conn, &sprev, &srecv, &sproc, &scompl)) recvLastProc = sproc;
+    recvNudgesThisEpisode++;
     IMP queueImp = impFor(conn, "xmppQueue", "@16@0:8");
     id queueId = nil;
     @try { if (queueImp) queueId = ((id(*)(id,SEL))queueImp)(conn, sel_registerName("xmppQueue")); } @catch (NSException *e) {}
@@ -666,52 +734,162 @@ static BOOL sendOfflineBatch200(id conn, NSString *why) {
         void *queuePtr = (__bridge void *)queueId;
         dispatch_queue_t queue = (__bridge dispatch_queue_t)queuePtr;
         dispatch_async(queue, sendBlock);
-        NSLog(@"[WAMsgFixMenu] recv-nudge sent200 why=%@ queue=1", why);
+        NSLog(@"[WAMsgFixMenu] recv-nudge sent count=%lld why=%@ queue=1", count, why);
     } else {
         dispatch_async(dispatch_get_main_queue(), sendBlock);
-        NSLog(@"[WAMsgFixMenu] recv-nudge sent200 why=%@ queue=0", why);
+        NSLog(@"[WAMsgFixMenu] recv-nudge sent count=%lld why=%@ queue=0", count, why);
     }
+    scheduleRecvVerify(conn, why);
     return YES;
 }
-// 1.0.18: when a queued send trips the gate while an offline resume is still
-// incomplete, ask the server for the rest of the offline batch first, then
-// open the gate. Without the batch request the forced state transition strands
-// the pending incoming stanzas on the server.
+// 1.0.19: when a queued send trips the gate while an offline resume is still
+// incomplete, do NOT force state 4 while the server still holds stanzas.
+// Request the remaining batch and schedule one one-shot +1.5 s fallback that
+// opens the gate only if the connection is still FetchOffline (state 3).
+// 1.0.19 fix: sendOfflineGen invalidates older fallbacks and bounds the state-4
+// retry to 2 one-shot attempts.
+static unsigned long sendOfflineGen;
+static void scheduleSendOfflineGate(id conn, NSString *why, unsigned long gen, int attempt) {
+    __weak id weakConn = conn;
+    NSString *copy = why ? [why copy] : @"unknown";
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        id owner = weakConn;
+        if (!owner) return;
+        if (gen != sendOfflineGen) return;
+        long long state = xmppState(owner);
+        if (state != 3) {
+            NSLog(@"[WAMsgFixMenu] send-offline-done why=%@ state=%lld", copy, state);
+            return;
+        }
+        BOOL ok = setXmppState(owner, 4);
+        if (ok) ok = xmppState(owner) != 3;
+        if (ok) {
+            NSLog(@"[WAMsgFixMenu] gate-action setstate4 why=%@", copy);
+            return;
+        }
+        NSLog(@"[WAMsgFixMenu] gate-action setstate4-failed why=%@", copy);
+        if (attempt < 2) scheduleSendOfflineGate(owner, copy, gen, attempt + 1);
+        else NSLog(@"[WAMsgFixMenu] send-offline-done why=%@ state=%lld", copy, xmppState(owner));
+    });
+}
 static void recoverOfflineOnSend(id conn, NSString *why) {
     if (!conn) return;
+    if (!why) why = @"unknown";
+    unsigned long gen = ++sendOfflineGen;
     long long prev = 0, recv = 0, proc = 0, compl = 0;
     BOOL have = progressCounts(conn, &prev, &recv, &proc, &compl);
     if (have && prev > 0 && proc < prev && compl == 0) {
-        NSLog(@"[WAMsgFixMenu] send-offline-fetch why=%@ prev=%lld recv=%lld proc=%lld compl=%lld",
-              why, prev, recv, proc, compl);
-        sendOfflineBatch200(conn, why);
+        long long remaining = prev - proc;
+        NSLog(@"[WAMsgFixMenu] send-offline-fetch why=%@ prev=%lld recv=%lld proc=%lld compl=%lld remaining=%lld",
+              why, prev, recv, proc, compl, remaining);
+        if (!recvNudgePending && recvNudgesThisEpisode < 4) {
+            sendOfflineBatch(conn, remaining, why);
+        } else if (recvNudgesThisEpisode >= 4) {
+            NSLog(@"[WAMsgFixMenu] recv-nudge-stop attempts=%d proc=%lld prev=%lld compl=%lld",
+                  recvNudgesThisEpisode, proc, prev, compl);
+        }
+        scheduleSendOfflineGate(conn, why, gen, 1);
+        return;
     }
     if (setXmppState(conn, 4)) NSLog(@"[WAMsgFixMenu] gate-action setstate4 why=%@", why);
     else NSLog(@"[WAMsgFixMenu] gate-action setstate4-failed why=%@", why);
 }
 static void recvNudgeFire(id conn, NSString *why) {
+    if (!conn) return;
+    if (!why) why = @"unknown";
     long long prev = 0, recv = 0, proc = 0, compl = 0;
     BOOL have = progressCounts(conn, &prev, &recv, &proc, &compl);
     long long state = xmppState(conn);
     NSLog(@"[WAMsgFixMenu] recv-nudge-fire why=%@ state=%lld have=%d prev=%lld recv=%lld proc=%lld compl=%lld",
           why, state, have ? 1 : 0, prev, recv, proc, compl);
     if (!have) { NSLog(@"[WAMsgFixMenu] recv-nudge-skip noprogress why=%@", why); return; }
-    if (prev <= 0 || proc >= prev || compl != 0) {
+    long long remaining = prev - proc;
+    if (compl != 0) {
+        if (proc < prev) {
+            NSLog(@"[WAMsgFixMenu] recv-shortfall prev=%lld proc=%lld compl=%lld remaining=%lld",
+                  prev, proc, compl, remaining);
+            scheduleShortfallRecheck(conn, why);
+        } else
+            NSLog(@"[WAMsgFixMenu] recv-nudge-skip complete why=%@ proc=%lld prev=%lld compl=%lld",
+                  why, proc, prev, compl);
+        return;
+    }
+    if (prev <= 0 || remaining <= 0) {
         NSLog(@"[WAMsgFixMenu] recv-nudge-skip complete why=%@ proc=%lld prev=%lld compl=%lld",
               why, proc, prev, compl);
+        return;
+    }
+    if (recvNudgesThisEpisode >= 4) {
+        NSLog(@"[WAMsgFixMenu] recv-nudge-stop attempts=%d proc=%lld prev=%lld compl=%lld",
+              recvNudgesThisEpisode, proc, prev, compl);
+        return;
+    }
+    if (recvNudgePending) {
+        NSLog(@"[WAMsgFixMenu] recv-nudge-skip pending why=%@", why);
         return;
     }
     // Do not require state==3 here: the send fast path may already have set
     // state 4 locally while the server still holds the rest of the offline
     // batch. Progress counters are the truth for receive.
-    sendOfflineBatch200(conn, why);
+    sendOfflineBatch(conn, remaining, why);
+}
+static void recvVerify(id conn, NSString *why) {
+    if (!conn) return;
+    if (!why) why = @"unknown";
+    long long prev = 0, recv = 0, proc = 0, compl = 0;
+    BOOL have = progressCounts(conn, &prev, &recv, &proc, &compl);
+    long long remaining = have ? prev - proc : 0;
+    NSLog(@"[WAMsgFixMenu] recv-verify why=%@ proc=%lld prev=%lld recv=%lld compl=%lld n=%d",
+          why, proc, prev, recv, compl, recvNudgesThisEpisode);
+    if (!have) return;
+    if (compl != 0) {
+        NSLog(@"[WAMsgFixMenu] recv-complete proc=%lld prev=%lld", proc, prev);
+        if (proc < prev) {
+            NSLog(@"[WAMsgFixMenu] recv-shortfall prev=%lld proc=%lld compl=%lld remaining=%lld",
+                  prev, proc, compl, remaining);
+            scheduleShortfallRecheck(conn, why);
+        }
+        return;
+    }
+    if (proc < prev && remaining > 0) {
+        if (proc > recvLastProc) {
+            // Processing is still advancing: wait instead of piling on batches.
+            if (recvVerifyWaits < 8) {
+                recvVerifyWaits++;
+                NSLog(@"[WAMsgFixMenu] recv-verify-wait n=%d", recvVerifyWaits);
+                scheduleRecvVerify(conn, why);
+            }
+            return;
+        }
+        if (recvNudgesThisEpisode >= 4) {
+            NSLog(@"[WAMsgFixMenu] recv-nudge-stop attempts=%d proc=%lld prev=%lld compl=%lld",
+                  recvNudgesThisEpisode, proc, prev, compl);
+            return;
+        }
+        NSLog(@"[WAMsgFixMenu] recv-next why=%@ remaining=%lld attempt=%d",
+              why, remaining, recvNudgesThisEpisode + 1);
+        sendOfflineBatch(conn, remaining, why);
+    }
 }
 static void armRecvNudge(id conn) {
     if (!conn) return;
+    if (!NSThread.isMainThread) {
+        __weak id weakConn = conn;
+        dispatch_async(dispatch_get_main_queue(), ^{ armRecvNudge(weakConn); });
+        return;
+    }
+    unsigned long ep = ++recvEpisode;
+    recvNudgesThisEpisode = 0;
+    recvNudgePending = 0;
+    recvLastProc = 0;
+    recvVerifyWaits = 0;
+    recvShortfallChecked = 0;
     __weak id weakConn = conn;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         id owner = weakConn;
         if (!owner) return;
+        if (ep != recvEpisode) return;
         long long prev = 0, recv = 0, proc = 0, compl = 0;
         BOOL have = progressCounts(owner, &prev, &recv, &proc, &compl);
         long long state = xmppState(owner);
@@ -723,6 +901,7 @@ static void armRecvNudge(id conn) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             id o2 = weakOwner;
             if (!o2) return;
+            if (ep != recvEpisode) return;
             long long p2 = 0, r2 = 0, pr2 = 0, c2 = 0;
             BOOL have2 = progressCounts(o2, &p2, &r2, &pr2, &c2);
             long long st2 = xmppState(o2);
